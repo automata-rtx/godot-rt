@@ -145,6 +145,8 @@ public:
 		Size2i native_capacity;
 		Rect2 native_region;
 		PackedVector2Array aperture;
+		Vector2 source_offset;
+		Vector3 eye_box;
 		uint64_t preparation_generation = 0;
 	};
 

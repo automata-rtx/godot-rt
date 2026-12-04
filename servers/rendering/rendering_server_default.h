@@ -818,6 +818,7 @@ public:
 	FUNC2(viewport_set_hybrid_pip_active, RID, bool)
 	FUNC2(viewport_set_hybrid_pip_blur_enabled, RID, bool)
 	FUNC3(viewport_set_hybrid_pip_region, RID, const Rect2 &, const PackedVector2Array &)
+	FUNC5(viewport_set_hybrid_pip_optic_pose, RID, const Rect2 &, const PackedVector2Array &, const Vector2 &, const Vector3 &)
 	FUNC1RC(Dictionary, viewport_get_hybrid_pip_status, RID)
 	FUNC1RC(double, viewport_get_measured_render_time_cpu, RID)
 	FUNC1RC(double, viewport_get_measured_render_time_gpu, RID)

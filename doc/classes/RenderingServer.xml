@@ -4450,6 +4450,17 @@
 				Enables or disables the experimental HybridPiP renderer, which defaults to disabled. Disabling a resident scope drops the viewport's scope-buffer reference when the rendering server processes the call. Legacy preparation releases regional state during subsequent rendering. Deactivate and disable when removing a sight. For frequent ADS switches, use [method viewport_set_hybrid_pip_active] instead so prepared resources remain available.
 			</description>
 		</method>
+		<method name="viewport_set_hybrid_pip_optic_pose">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="native_region" type="Rect2" />
+			<param index="2" name="aperture" type="PackedVector2Array" />
+			<param index="3" name="source_offset" type="Vector2" />
+			<param index="4" name="eye_box" type="Vector3" />
+			<description>
+				Updates a magnified lens-only sight pose without preparing new buffers. The source axis is the aperture center plus [param source_offset] in normalized output coordinates. The XY components of [param eye_box] place the center of the soft clear disk in lens radii (positive Y down), and Z sets its radius in the same units. Zero radius disables the shadow. Calling [method viewport_set_hybrid_pip_region] clears both offsets and the shadow.
+			</description>
+		</method>
 		<method name="viewport_set_hybrid_pip_region">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />

@@ -56,6 +56,7 @@ layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D compose
 layout(r32f, set = 0, binding = 5) uniform restrict writeonly image2D composed_depth;
 
 layout(set = 0, binding = 6, std140) uniform LensAperture {
+	vec4 eye_box;
 	vec4 vertices[16];
 }
 lens;
@@ -89,6 +90,7 @@ layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D blurred
 // CPU mirrors these exact std140 arrays. Disk samples are initialized once per
 // owner during preparation; only the vertex prefix changes as the scope moves.
 layout(set = 0, binding = 3, std140) uniform Aperture {
+	vec4 eye_box;
 	vec4 vertices[16];
 	vec4 disk[16];
 }
@@ -179,6 +181,16 @@ float lens_coverage(vec2 pixel) {
 	return clamp(distance_inside + 0.5, 0.0, 1.0);
 }
 
+vec4 lens_color(ivec2 texel, vec2 pixel) {
+	vec4 color = texelFetch(native_color, texel, 0);
+	if (lens.eye_box.z > 0.0) {
+		vec2 local = (pixel - params.lens_center) / max(params.lens_radius, 1.0);
+		float radius = distance(local, lens.eye_box.xy);
+		color.rgb *= 1.0 - smoothstep(lens.eye_box.z - 0.10, lens.eye_box.z, radius);
+	}
+	return color;
+}
+
 float native_weight(vec2 pixel) {
 	vec2 crop_begin = vec2(params.crop_position);
 	vec2 crop_end = crop_begin + vec2(params.crop_size);
@@ -224,7 +236,7 @@ void main() {
 			glass = lens_coverage(pixel);
 			if (glass >= 1.0) {
 				vec2 uv = (vec2(lens_texel) + 0.5) / vec2(params.native_color_size);
-				imageStore(composed_color, pos, texelFetch(native_color, lens_texel, 0));
+				imageStore(composed_color, pos, lens_color(lens_texel, pixel));
 				imageStore(composed_depth, pos, vec4(region_depth(native_depth, params.native_depth_size, uv), 0.0, 0.0, 0.0));
 				return;
 			}
@@ -254,7 +266,7 @@ void main() {
 	float depth = region_depth(background_depth, params.background_depth_size, background_uv);
 	vec4 color = reconstruct(background_color, background_depth, params.background_color_size, params.background_depth_size, background_uv, depth);
 	if (glass > 0.0) {
-		color = mix(color, texelFetch(native_color, lens_texel, 0), glass);
+		color = mix(color, lens_color(lens_texel, pixel), glass);
 		if (glass >= 0.5) {
 			vec2 uv = (vec2(lens_texel) + 0.5) / vec2(params.native_color_size);
 			depth = region_depth(native_depth, params.native_depth_size, uv);

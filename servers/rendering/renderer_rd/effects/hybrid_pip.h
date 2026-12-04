@@ -87,6 +87,7 @@ public:
 		// Optional output footprint of the reconstructed image when only the
 		// glass receives native-region samples. The housing uses the background.
 		Rect2i lens_only_coverage;
+		Vector3 eye_box; // Clear disk center XY and radius in lens radii.
 		bool preview_resolve = false;
 		// Output pixels at 720p, scaled proportionally with output height.
 		float near_radius = 2.0f;
@@ -146,12 +147,13 @@ private:
 		float aperture_feather[2];
 	};
 	struct ApertureUniform {
+		float eye_box[4];
 		float vertices[MAX_APERTURE_VERTICES][4];
 		float disk[BLUR_TAPS][4]; // Unit-disk XY and Gaussian weight.
 	};
 	static_assert(sizeof(ComposePushConstant) == 120);
 	static_assert(sizeof(BlurPushConstant) == 56);
-	static_assert(sizeof(ApertureUniform) == 512);
+	static_assert(sizeof(ApertureUniform) == 528);
 
 	HybridPipShaderRD shader;
 	RID shader_version;

@@ -4044,11 +4044,12 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 			center += vertex * Vector2(output_size);
 		}
 		center /= configuration.aperture.size();
-		if (!center.is_finite() || !Rect2(native_rect).has_point(center)) {
+		const Vector2 source_axis = center + configuration.source_offset * Vector2(output_size);
+		if (!source_axis.is_finite() || !Rect2(native_rect).has_point(source_axis)) {
 			return decline("optic_axis_outside_native_source");
 		}
-		const Vector2 local = center - Vector2(native_rect.position);
-		const Vector2 offset = local * (Vector2(native_target_size) / Vector2(native_rect.size) - Vector2(1, 1));
+		const Vector2 local = source_axis - Vector2(native_rect.position);
+		const Vector2 offset = local * (Vector2(native_target_size) / Vector2(native_rect.size)) - (center - Vector2(native_rect.position));
 		lens_only_coverage = Rect2i(native_rect.position - Vector2i(offset.round()), native_target_size);
 		aperture_coverage = lens_only_coverage;
 	}
@@ -4362,6 +4363,7 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		if (native_target_size != native_rect.size || lens_only) {
 			settings.magnify_aperture = magnify_aperture;
 			settings.lens_only_coverage = lens_only_coverage;
+			settings.eye_box = configuration.eye_box;
 #ifdef TOOLS_ENABLED
 			settings.preview_resolve = ProjectSettings::get_singleton()->get_setting("rendering/hybrid_pip/preview_resolve", false);
 #endif

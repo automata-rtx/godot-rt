@@ -325,6 +325,7 @@ public:
 	void viewport_set_hybrid_pip_active(RID p_viewport, bool p_active);
 	void viewport_set_hybrid_pip_blur_enabled(RID p_viewport, bool p_enabled);
 	void viewport_set_hybrid_pip_region(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture);
+	void viewport_set_hybrid_pip_optic_pose(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture, const Vector2 &p_source_offset, const Vector3 &p_eye_box);
 	Dictionary viewport_get_hybrid_pip_status(RID p_viewport) const;
 
 	float viewport_get_measured_render_time_cpu(RID p_viewport) const;

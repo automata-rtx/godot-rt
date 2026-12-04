@@ -1835,6 +1835,12 @@ void RendererViewport::viewport_set_hybrid_pip_blur_enabled(RID p_viewport, bool
 }
 
 void RendererViewport::viewport_set_hybrid_pip_region(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture) {
+	viewport_set_hybrid_pip_optic_pose(p_viewport, p_native_region, p_aperture, Vector2(), Vector3());
+}
+
+void RendererViewport::viewport_set_hybrid_pip_optic_pose(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture, const Vector2 &p_source_offset, const Vector3 &p_eye_box) {
+	ERR_FAIL_COND(!p_source_offset.is_finite() || Math::abs(p_source_offset.x) > 1.0 || Math::abs(p_source_offset.y) > 1.0);
+	ERR_FAIL_COND(!p_eye_box.is_finite() || p_eye_box.z < 0.0);
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 	ERR_FAIL_COND(!p_native_region.position.is_finite() || !p_native_region.size.is_finite() || p_native_region.size.x <= 0 || p_native_region.size.y <= 0);
@@ -1844,6 +1850,8 @@ void RendererViewport::viewport_set_hybrid_pip_region(RID p_viewport, const Rect
 	}
 	viewport->hybrid_pip_configuration.native_region = p_native_region;
 	viewport->hybrid_pip_configuration.aperture = p_aperture;
+	viewport->hybrid_pip_configuration.source_offset = p_source_offset;
+	viewport->hybrid_pip_configuration.eye_box = p_eye_box;
 	if (viewport->hybrid_buffers().is_valid()) {
 		viewport->hybrid_buffers()->set_hybrid_pip_configuration(viewport->hybrid_pip_configuration);
 	}

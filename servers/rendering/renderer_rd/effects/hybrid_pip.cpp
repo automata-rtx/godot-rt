@@ -160,7 +160,10 @@ bool HybridPiP::render(const Ref<HybridPiPViewData> &p_data, const Inputs &p_inp
 		return false;
 	}
 	const Rect2i aperture_coverage = lens_only ? p_settings.lens_only_coverage : p_layout.protected_rect;
-	float aperture[MAX_APERTURE_VERTICES][4] = {};
+	ApertureUniform aperture = {};
+	aperture.eye_box[0] = p_settings.eye_box.x;
+	aperture.eye_box[1] = p_settings.eye_box.y;
+	aperture.eye_box[2] = p_settings.eye_box.z;
 	real_t aperture_area = 0.0;
 	for (int vertex = 0; vertex < p_aperture.size(); vertex++) {
 		const Vector2 &position = p_aperture[vertex];
@@ -178,8 +181,8 @@ bool HybridPiP::render(const Ref<HybridPiPViewData> &p_data, const Inputs &p_inp
 				return false;
 			}
 		}
-		aperture[vertex][0] = position.x;
-		aperture[vertex][1] = position.y;
+		aperture.vertices[vertex][0] = position.x;
+		aperture.vertices[vertex][1] = position.y;
 	}
 	if (p_settings.blur_enabled && (!Math::is_finite(aperture_area) || Math::abs(aperture_area) <= real_t(1e-12))) {
 		return false;
@@ -337,7 +340,7 @@ bool HybridPiP::render(const Ref<HybridPiPViewData> &p_data, const Inputs &p_inp
 	blur_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_data->aperture_uniform));
 	RID compose_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, MODE_COMPOSE), 0, compose_uniforms);
 	RID blur_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, MODE_BLUR), 0, blur_uniforms);
-	if (compose_set.is_null() || blur_set.is_null() || rd->buffer_update(p_data->aperture_uniform, 0, sizeof(aperture), aperture) != OK) {
+	if (compose_set.is_null() || blur_set.is_null() || rd->buffer_update(p_data->aperture_uniform, 0, sizeof(aperture.eye_box) + sizeof(aperture.vertices), &aperture) != OK) {
 		return false;
 	}
 	LocalVector<RID> downsample_sets;

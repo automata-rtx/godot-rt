@@ -49,6 +49,10 @@ Build the square in **final 3D output pixels** using `viewport_get_hybrid_pip_st
 
 Supply 3–16 ordered vertices of the projected, convex glass opening. The compositor uses their mean as its optical axis and their farthest distance as the circle radius, then clips to the polygon with a one-pixel edge. For a round lens use evenly spaced vertices. In lens-only mode the axis must lie inside the input rectangle and the *reconstructed* footprint must cover all visible glass. The lower-resolution region can draw the housing. A sight with a large or off-center lens may need a larger input or a different placement. Leave an actual unobstructed optical bore in the sight art. The compositor samples scene color including visible foreground geometry.
 
+### Optional moving eyepiece
+
+On builds exposing `viewport_set_hybrid_pip_optic_pose`, a magnified lens-only sight can submit the same rectangle and rim plus a source offset and an eye-box mask in one call. Add the normalized source offset to the projected rim center to obtain the desired scene sampling axis. The eye-box vector places the clear disk relative to the projected rim center in units of lens radius (X right, Y down) and sets its radius in Z. A zero radius disables shading. The compositor applies the soft dark edge after reconstruction. The reconstructed footprint must cover the projected glass throughout motion. Keep the crop dimensions fixed for a given profile. The ordinary region setter restores the baseline mapping and clears the shadow.
+
 ## Runtime contract
 
 Use the main viewport RID and these `RenderingServer` methods:

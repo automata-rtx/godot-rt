@@ -61,6 +61,8 @@ releases batch state and invalidates incompatible native histories.
 
 ## Coordinates and histories
 
+The optional per-viewport optic pose decouples the source axis from the projected aperture center. Compute one integer texture translation from the two axes, crop origin and reconstruction ratio. Use its translated footprint for both coverage validation and composition. The aperture uniform begins with a four-float eye-box entry shared by the composition and blur layouts, followed by rim vertices and the prepared blur kernel. Update only the pose and rim prefix during play. Lens-only composition attenuates reconstructed RGB inside the glass, retaining scene depth and alpha. Ordinary region updates clear the pose.
+
 `hybrid_pip_layout.h` defines bounded integer crop placement, capacity and parent
 UV mapping. `RenderSceneDataRD::configure_region_from` copies value state, crops
 current/previous projections and transforms jitter without copying UBO ownership.
