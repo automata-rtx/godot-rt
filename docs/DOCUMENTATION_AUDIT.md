@@ -6,6 +6,10 @@ shadows, and the General / Advanced Fork Options split. These changes are not al
 represented by HEAD alone. This was a documentation/source audit, with no engine
 launch, new benchmark, or new rendering acceptance result.
 
+## HybridPiP follow-up, December 3, 2026
+
+Reviewed the portable scope guide, project handoff, branch status, historical plans and porting notes against the renderer at `ecaaa935c9` and the fps-proto sandbox scripts. For current build identity and validation limits see [status](STATUS.md). The November reports retain their original build and measurement scope.
+
 ## Authority and scope
 
 The portable `GodotForkDocs/` pack owns project-facing behavior. Engine

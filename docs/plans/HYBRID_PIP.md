@@ -1,25 +1,17 @@
 # HybridPiP implementation plan
 
 Planning baseline: `91c24b8bd6ad8259e89c2a541c199316444982ed`, 2026-11-06.
-Branch: `HybridPiP`, created from current `master`. Implementation subsequently
+Branch: `HybridPiP`, created from the above `master` baseline. Implementation subsequently
 authorized by the owner, including repeated renderer validation. This document
 preserves the design and acceptance gates; current source contracts live in
 [the integration guide](../internals/hybrid-pip.md). It does not itself authorize
 engine/game runs or changes to project assets.
 
-Initial regional prototype checkpoint (historical): the initial regional renderer is implemented and has targeted
-GPU validation, but its performance and transition gates are not closed. The
-[validation report](../validation/hybrid_pip/RESULTS.md) records negligible 720p
-matched-blur GPU savings, extra CPU/memory cost, deferred 1080p/native performance
-controls, and regional upscalers that remain unimplemented. Further render runs
-are currently prohibited by the owner. Do not read this plan as a completion claim.
+The [initial validation report](../validation/hybrid_pip/RESULTS.md) covers the early regional prototype. Later branch behavior and validation are tracked in [current status](../STATUS.md).
 
-## Resident renderer and sight placement checkpoint, November 8, 2026
+## Sight placement and camera policy
 
-The [runtime guide](../../GodotForkDocs/features/hybrid-pip.md) describes the
-resident ADS path, independent regional DLSS reconstruction, lens-only composition
-and automatic fallback to ordinary ADS. The sandbox uses a centered opening and
-height-based calibration. The following placement and camera policies are proposals.
+The [runtime guide](../../GodotForkDocs/features/hybrid-pip.md) covers resident ADS, independent regional DLSS, automatic fallback and the moving-eyepiece API. The sandbox projects the placeholder rim in gameplay mode. Its centered comparison uses height-based calibration. Fitted 16:9 sizing and a change to the player camera's aspect policy remain proposals.
 
 - For a reference source square of 360 pixels at 2560 × 1440, use final 3D
   output dimensions and compute `s = min(width / 2560, height / 1440)` with
@@ -38,12 +30,9 @@ height-based calibration. The following placement and camera policies are propos
   the actual ADS camera into final output coordinates. Check coverage at the
   selected zoom and across the expected sway range.
 - The source rectangle, reconstructed texture and visible aperture have
-  different extents. The current API can translate a fixed-size crop each
-  frame and retains previous crop mapping. Keeping the source fixed while
-  moving the glass is another candidate within available coverage. The
-  current compositor derives its optical axis from the aperture vertices.
-  Independent image motion, glass clipping and eye-position shading would
-  require an explicit design and moving-image validation.
+  different extents. The renderer supports a stationary or translated fixed-size
+  crop, independent sampling within its coverage and a soft eye-box mask.
+  Ordinary region updates restore sampling about the glass center.
 - Prepare buffer dimensions on sight or output changes. Avoid resizing on
   sway. Validate lens coverage, edge history and ADS transitions on 16:9,
   ultrawide and square outputs before adopting a placement policy.

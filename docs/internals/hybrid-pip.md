@@ -1,6 +1,6 @@
 # HybridPiP integration and porting contract
 
-Experimental branch implementation based on `91c24b8bd6`, November 2026.
+Opt-in renderer on master. The implementation was developed on HybridPiP from `91c24b8bd6` through `ecaaa935c9`.
 Read [shared RT](shared-raytracing.md), [AMD GI](amd-gi.md) and
 [RT shadows](rt-shadows.md) before porting this layer. Implement it **after** those
 consumers, not as independent copies of them. The disabled path remains the
@@ -100,8 +100,8 @@ blur uses a prepared color mip pyramid and 16 weighted disk samples, with
 fourfold angular symmetry and four-point radial quadrature. Small radii use mip
 zero; larger radii select continuous LOD with variance compensation. Aperture
 pixels retain the sharp base image. The near/far curve remains 2/10.72 pixels
-at 720p over 0.12/25 meters. The aperture UBO is 512 bytes (16 vertices and 16
-samples). Shader and C++ layouts must stay paired.
+at 720p over 0.12/25 meters. The aperture UBO is 528 bytes (one 16-byte eye-box entry, 16 vertices and 16
+samples, each 16 bytes). Shader and C++ layouts must stay paired.
 
 Composition writes pyramid mip zero; each downsample reads one prepared mip
 view and writes the next, in separate compute lists. The blur reads the chain

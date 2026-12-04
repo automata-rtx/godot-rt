@@ -26,6 +26,8 @@ do not discard all warnings/errors to get a green fixture.
 
 For resident ADS, verify no regional allocation is requested before a scoped equip, repeated active toggles reuse the same preparation generation, and disabling on unequip releases the scope parent. Check the ordinary upscaler after release, a size change, live-owner teardown and actual activation in a matching export. The [portable contract](../GodotForkDocs/features/hybrid-pip.md) distinguishes the resident and original preparation APIs.
 
+For the moving eyepiece, verify a fixed-size crop with an independently moving glass and source axis. Check the aim marker against a magnified landmark, the mask at the rim, and switching back to ordinary region updates. The fps-proto sandbox has headless pose, recoil and reticle checks. Visual quality during movement and in an export requires a rendered check.
+
 Use the [regional fixtures](validation/hybrid_pip/README.md) and
 [recorded results/open gates](validation/hybrid_pip/RESULTS.md). Cover both
 feature-off and prepared-uniform behavior, regional histories, GI queue variants,

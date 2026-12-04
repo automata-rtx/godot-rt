@@ -16,7 +16,7 @@ The gate is **per viewport and explicit**. The engine cannot infer what is equip
 | --- | --- | --- |
 | Start with ordinary sights | Leave HybridPiP disabled | No scope parent or regional children are allocated for this viewport. |
 | Equip a magnified optic | Set its runtime overrides and layout, then call `viewport_prepare_resident_hybrid_pip` once | Enables the configuration. The dedicated parent is created on its first eligible active draw. Preparation alone does not exercise either DLSS child. |
-| Warm under a loading cover | With the actual camera, representative mesh and GI ready, request active, wait across rendered frames for actual `active=true`, then request inactive | Both regional resolves have an opportunity to run before the first visible ADS. Bound the wait and cancel it if the camera, sight or level changes. An equip during open play can still have a cold first activation. |
+| Warm under a loading cover | With the actual camera, representative mesh and GI ready, request active, wait across rendered frames for `resident_state="active"` or `"fallback"`, then request inactive | Both regional resolves have an opportunity to run before the first visible ADS. Bound the wait and cancel it if the camera, sight or level changes. An equip during open play can still have a cold first activation. |
 | ADS on / off with the same optic | Call only `viewport_set_hybrid_pip_active(view, aiming)` on transitions | Hip-fire draws its ordinary camera. The regional buffers stay resident between aims. The inactive view has no second world draw. An enabled temporal scope can still request previous geometry transforms. |
 | Unequip, switch to iron sights, or leave the world | Request inactive, then call `viewport_set_hybrid_pip_enabled(view, false)` on the original RID and restore owned runtime overrides | Drops that viewport's reference to the scope parent and its child buffers. Shared renderer facilities and driver caches have separate lifetimes. An immediate drop in total process VRAM is not guaranteed. |
 
@@ -47,11 +47,13 @@ The overrides above are **process-wide**. Save the previous values once when tak
 
 Build the square in **final 3D output pixels** using `viewport_get_hybrid_pip_status(view)["viewport_size"]`. Keep its side fixed as it moves. Snap its origin to integer pixels. The sandbox insets the rectangle by 0.125 pixel on each edge before normalization so outward floor/ceil rounding recovers the intended side. Divide positions and extents independently by output width and height. A zero-sized viewport must wait for a valid resize.
 
-Supply 3–16 ordered vertices of the projected, convex glass opening. The compositor uses their mean as its optical axis and their farthest distance as the circle radius, then clips to the polygon with a one-pixel edge. For a round lens use evenly spaced vertices. In lens-only mode the axis must lie inside the input rectangle and the *reconstructed* footprint must cover all visible glass. The lower-resolution region can draw the housing. A sight with a large or off-center lens may need a larger input or a different placement. Leave an actual unobstructed optical bore in the sight art. The compositor samples scene color including visible foreground geometry.
+Supply 3–16 ordered vertices of the projected, convex glass opening. The compositor uses their mean as the glass center and default sampling axis and their farthest distance as the circle radius, then clips to the polygon with a one-pixel edge. For a round lens use evenly spaced vertices. In lens-only mode the axis must lie inside the input rectangle and the *reconstructed* footprint must cover all visible glass. The lower-resolution region can draw the housing. A sight with a large or off-center lens may need a larger input or a different placement. Leave an actual unobstructed optical bore in the sight art. The compositor samples scene color including visible foreground geometry.
 
 ### Optional moving eyepiece
 
 On builds exposing `viewport_set_hybrid_pip_optic_pose`, a magnified lens-only sight can submit the same rectangle and rim plus a source offset and an eye-box mask in one call. Add the normalized source offset to the projected rim center to obtain the desired scene sampling axis. The eye-box vector places the clear disk relative to the projected rim center in units of lens radius (X right, Y down) and sets its radius in Z. A zero radius disables shading. The compositor applies the soft dark edge after reconstruction. The reconstructed footprint must cover the projected glass throughout motion. Keep the crop dimensions fixed for a given profile. The ordinary region setter restores the baseline mapping and clears the shadow.
+
+For a reticle, map the gameplay aim point through the same crop and integer translation as the magnified image. With positions in final output pixels, the displayed position is `crop_origin + (aim_pixel - crop_origin) * zoom - source_translation`. For the square lens, `source_translation` is the rounded value of `(source_axis - crop_origin) * zoom - (glass_center - crop_origin)`. Use the final submitted pose after any coverage adjustment. Draw the reticle inside the projected opening while the regional lens is active. The game owns firing, camera motion and the amount of shading.
 
 ## Runtime contract
 
@@ -60,6 +62,7 @@ Use the main viewport RID and these `RenderingServer` methods:
 | Method | Purpose |
 | --- | --- |
 | `viewport_set_hybrid_pip_region(viewport, rectangle, aperture)` | Supply a normalized source rectangle plus 3–16 ordered output-space vertices around the clear lens opening |
+| `viewport_set_hybrid_pip_optic_pose(viewport, rectangle, aperture, source_offset, eye_box)` | Update the crop, projected opening, scene sampling axis and clear disk together. Check for this method separately on older resident builds. |
 | `viewport_prepare_hybrid_pip(viewport, capacity)` | Enable and prepare a fixed native crop allocation, in output pixels; call behind a loading cover |
 | `viewport_prepare_resident_hybrid_pip(viewport, capacity)` | Keep a separate native compositor parent so hip-fire can use full-view DLSS and its own AA. Activate once behind the loading screen to warm both regional upscalers. Ordinary ADS toggles retain both sets of buffers and draw only the selected path. |
 | `viewport_get_hybrid_pip_status(viewport)` | Check `ready`, actual `active`, and fallback `reason`; also reports dimensions and frame counters |
@@ -82,7 +85,7 @@ rendering. Do not parse diagnostic reason strings as a stable API.
 The unmagnified rectangular mode protects the chosen scope rectangle. Its capacity can cover the entire housing. For lens-only magnification use the aperture and reconstruction rules above.
 
 - `native_aa` selects off, FXAA, SMAA, TAA, FSR2 or DLSS (0 through 5). `native_scale` is input pixels divided by reconstruction pixels per axis. At 100%, DLSS uses DLAA. Spatial FSR1 can be enabled separately via `native_fsr1`.
-- For an adjustable DLSS optic, set `native_aa=5`, `magnify_aperture=true` and `lens_only=true`. Center the square source rectangle on the optical axis. With an input side of *S* pixels and desired zoom *Z* (1–4), use reconstructed side *T* = round(*S* × *Z*), `native_resolve_scale=T/S` and `native_scale=S/T`. The scale percentage is 100 × *S* / *T*. Streamline receives the actual dimensions together with an SDK quality mode. The shader copies reconstructed texels one-to-one inside the lens. The reconstructed footprint must cover every visible aperture vertex.
+- For an adjustable DLSS optic, set `native_aa=5`, `magnify_aperture=true` and `lens_only=true`. For a centered optic, center the square source rectangle on the optical axis. With an input side of *S* pixels and desired zoom *Z* (1–4), use reconstructed side *T* = round(*S* × *Z*), `native_resolve_scale=T/S` and `native_scale=S/T`. The scale percentage is 100 × *S* / *T*. Streamline receives the actual dimensions together with an SDK quality mode. The shader copies reconstructed texels one-to-one inside the lens. The reconstructed footprint must cover every visible aperture vertex.
 - `background_reconstruction=2` enables outer DLSS Performance, rendering at one quarter of the display width and height and reconstructing to half of each. The default background mode can use `background_fxaa`.
 - During ADS, check `active`, `native_input_size`, `native_target_size`, `native_rect`, `lens_only` and `background_reconstruction` in the viewport status. Input and target are child texture dimensions; the source rectangle describes the sampled area in parent output coordinates.
 
@@ -104,6 +107,8 @@ reflections, external depth, debug rendering, orthographic/multiview cameras,
 reflection probes and partial render regions. KEEP/CANVAS/CAMERA_FEED environment
 backgrounds also use uniform rendering. Ordinary fog, sky, fixed exposure,
 VBAO/contact shadows and the fork's RT shadows have regional adapters.
+
+A visible material with `BaseMaterial3D.use_fov_override` writes the projection matrix. For a separate hip-fire weapon FOV, use the ordinary material variant before scoped warm-up or activation. Equal FOV values still trigger the shader compatibility check. Independent weapon-FOV reconstruction for GI and RT shadows is outside the current renderer contract.
 
 The filter border is finite; movement and lighting boundaries still require
 scene-specific visual review. Prepared native, background and uniform histories
