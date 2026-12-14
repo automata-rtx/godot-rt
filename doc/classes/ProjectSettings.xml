@@ -2982,8 +2982,36 @@
 		<member name="rendering/environment/ssao/fadeout_to" type="float" setter="" getter="" default="300.0">
 			Distance at which the screen-space ambient occlusion is fully faded out. Use this hide ambient occlusion from far away.
 		</member>
+		<member name="rendering/environment/ssao/ground_truth/intensity_scale" type="float" setter="" getter="" default="0.5">
+			Multiplies [member Environment.ssao_intensity] for Ground Truth. The default maps an intensity of 2.0 to 1.0.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/scale_radius_with_distance" type="bool" setter="" getter="" default="true">
+			If enabled, Ground Truth keeps a fixed apparent radius as surfaces recede. Disable to interpret [member Environment.ssao_radius] in world units.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/screen_radius" type="float" setter="" getter="" default="0.1">
+			Fraction of internal screen height multiplied by [member Environment.ssao_radius] when [member rendering/environment/ssao/ground_truth/scale_radius_with_distance] is enabled. A wider reach spreads the samples farther apart.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/shading_rate" type="int" setter="" getter="" default="1">
+			Reduced sampling for Ground Truth when [member rendering/environment/ssao/half_size] is enabled. Quarter Resolution shades one pixel per 2 by 2 block. Checkerboard shades alternate pixels on every row and usually preserves finer detail.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/slices" type="int" setter="" getter="" default="4">
+			Number of directions sampled by Ground Truth. Increasing this increases work per shaded pixel.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/steps_per_slice" type="int" setter="" getter="" default="8">
+			Maximum samples per side of each slice. The default of 8 steps with 4 slices gives up to 64 depth samples per shaded pixel.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/thickness" type="float" setter="" getter="" default="0.3">
+			Estimated occluder thickness as a fraction of the Ground Truth radius. Higher values let thin surfaces block more light.
+		</member>
+		<member name="rendering/environment/ssao/ground_truth/visibility_bitmask" type="bool" setter="" getter="" default="true">
+			If enabled, Ground Truth tracks 32 angular sectors per slice so gaps between blockers can remain visible. Disable to use a continuous horizon on each side instead.
+		</member>
 		<member name="rendering/environment/ssao/half_size" type="bool" setter="" getter="" default="true" keywords="resolution">
-			If [code]true[/code], screen-space ambient occlusion will be rendered at half size and then upscaled before being added to the scene. This is significantly faster but may miss small details. If [code]false[/code], screen-space ambient occlusion will be rendered at full size.
+			If [code]true[/code], standard SSAO uses half resolution along each axis. Ground Truth uses [member rendering/environment/ssao/ground_truth/shading_rate]. If [code]false[/code], both methods use the full internal resolution.
+		</member>
+		<member name="rendering/environment/ssao/method" type="int" setter="" getter="" default="0">
+			Default for [member Environment.ssao_method] in Forward+. Select [code]Screen Space (Legacy)[/code] for standard SSAO or [code]Ground Truth[/code] for slice-based occlusion with an optional visibility bitmask. Enable [member Environment.ssao_enabled] separately.
+			The quality, adaptive target, blur passes, detail, horizon and sharpness settings only apply to standard SSAO.
 		</member>
 		<member name="rendering/environment/ssao/quality" type="int" setter="" getter="" default="2">
 			Sets the quality of the screen-space ambient occlusion effect. Higher values take more samples and so will result in better quality, at the cost of performance. Setting to [code]Ultra[/code] will use the [member rendering/environment/ssao/adaptive_target] setting.

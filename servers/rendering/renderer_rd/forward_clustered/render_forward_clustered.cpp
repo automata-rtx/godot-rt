@@ -121,6 +121,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		render_buffers->clear_context(RB_SCOPE_FORWARD_CLUSTERED);
 		render_buffers->clear_context(RB_SCOPE_SSDS);
 		render_buffers->clear_context(RB_SCOPE_SSIL);
+		render_buffers->clear_context(RB_SCOPE_GTAO);
 		render_buffers->clear_context(RB_SCOPE_SSAO);
 		render_buffers->clear_context(RB_SCOPE_SSR);
 		render_buffers->clear_context(RB_SCOPE_SSCS);
@@ -1468,6 +1469,46 @@ void RenderForwardClustered::setup_added_decal(const Transform3D &p_transform, c
 
 /* Render scene */
 
+bool RenderForwardClustered::_try_process_gtao(const Ref<RenderSceneBuffersRD> &p_render_buffers, RID p_environment, RID p_normal_buffer, const Projection &p_projection) {
+	const RSE::EnvironmentSSAOMethod method = environment_get_ssao_method(p_environment);
+	const bool requested = method == RSE::ENV_SSAO_METHOD_GROUND_TRUTH ||
+			(method == RSE::ENV_SSAO_METHOD_DEFAULT && GLOBAL_GET_CACHED(int, "rendering/environment/ssao/method") == 1);
+	if (!requested || p_render_buffers->get_view_count() != 1 || p_projection.is_orthogonal()) {
+		return false;
+	}
+
+	const Size2i size = p_render_buffers->get_internal_size();
+	if (MAX(size.x, size.y) < (1 << (RendererRD::GTAO::DEPTH_MIP_COUNT - 1))) {
+		return false;
+	}
+
+	if (!gtao) {
+		gtao = memnew(RendererRD::GTAO);
+	}
+	if (!gtao->is_valid()) {
+		return false;
+	}
+
+	RENDER_TIMESTAMP("Process GTAO");
+	RendererRD::GTAO::Settings settings;
+	settings.radius = environment_get_ssao_radius(p_environment);
+	settings.intensity = environment_get_ssao_intensity(p_environment) *
+			GLOBAL_GET_CACHED(float, "rendering/environment/ssao/ground_truth/intensity_scale");
+	settings.power = environment_get_ssao_power(p_environment);
+	settings.fade_from = ss_effects->ssao_get_fadeout_from();
+	settings.fade_to = ss_effects->ssao_get_fadeout_to();
+	settings.scale_radius_with_distance = GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/ground_truth/scale_radius_with_distance");
+	settings.screen_radius = GLOBAL_GET_CACHED(float, "rendering/environment/ssao/ground_truth/screen_radius");
+	settings.thickness = GLOBAL_GET_CACHED(float, "rendering/environment/ssao/ground_truth/thickness");
+	settings.use_bitmask = GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/ground_truth/visibility_bitmask");
+	settings.slice_count = GLOBAL_GET_CACHED(int, "rendering/environment/ssao/ground_truth/slices");
+	settings.steps_per_slice = GLOBAL_GET_CACHED(int, "rendering/environment/ssao/ground_truth/steps_per_slice");
+	settings.half_resolution = ss_effects->ssao_is_half_size();
+	settings.checkerboard = settings.half_resolution && GLOBAL_GET_CACHED(int, "rendering/environment/ssao/ground_truth/shading_rate") == 1;
+
+	return gtao->process(p_render_buffers, p_normal_buffer, p_projection, settings);
+}
+
 void RenderForwardClustered::_process_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections) {
 	ERR_FAIL_NULL(ss_effects);
 	ERR_FAIL_COND(p_render_buffers.is_null());
@@ -1703,14 +1744,21 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			ss_effects->allocate_last_frame_buffer(rb, p_use_ssil, p_use_ssr);
 		}
 
-		if (p_use_ssao || p_use_ssil) {
+		// GTAO builds its own depth pyramid. SSIL still needs the shared deinterleaved depth.
+		const bool used_gtao = p_use_ssao && _try_process_gtao(rb, p_render_data->environment, p_normal_roughness_slices[0], p_render_data->scene_data->view_projection[0]);
+		if (!used_gtao && gtao && rb->has_texture(RB_SCOPE_GTAO, RB_TEX_GTAO_DEPTH)) {
+			rb->clear_context(RB_SCOPE_GTAO);
+		}
+
+		const bool use_legacy_ssao = p_use_ssao && !used_gtao;
+		if (use_legacy_ssao || p_use_ssil) {
 			RENDER_TIMESTAMP("Prepare Depth for SSAO/SSIL");
 			// Convert our depth buffer data to linear data in
 			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
 				ss_effects->downsample_depth(rb, v, p_render_data->scene_data->view_projection[v]);
 			}
 
-			if (p_use_ssao) {
+			if (use_legacy_ssao) {
 				_process_ssao(rb, p_render_data->environment, p_normal_roughness_slices, p_render_data->scene_data->view_projection);
 			}
 
@@ -5436,6 +5484,10 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (gtao != nullptr) {
+		memdelete(gtao);
+		gtao = nullptr;
+	}
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;
