@@ -324,6 +324,75 @@ public:
 		void set_multiview_camera(const Transform3D &p_transform, const LocalVector<Transform3D> &p_offsets, const LocalVector<Projection> &p_projection, bool p_is_orthogonal, bool p_vaspect, uint32_t p_visible_layers = 0xFFFFFFFF);
 	};
 
+	/* Shared ray-query scene inputs */
+
+	// One mesh instance to place in the raytracing acceleration structure. This
+	// list is deliberately not frustum culled so that geometry behind the camera
+	// still casts shadows.
+	struct RaytracingInstance {
+		RID mesh;
+		// Set only for skinned or blend-shaped geometry, whose vertices are
+		// deformed per instance and so cannot share the mesh's structure.
+		RID mesh_instance;
+		Transform3D transform;
+		uint32_t layer_mask = 0xFFFFFFFF;
+		// One bit per surface of the mesh, clear where the surface's material
+		// cannot write a shadow. Surfaces past the thirty-second always cast.
+		uint32_t surface_mask = 0xFFFFFFFF;
+	};
+
+	static constexpr uint32_t MAX_RT_GI_INSTANCES = 65536;
+	static constexpr uint32_t MAX_RT_GI_LIGHTS = 1024;
+
+	// Independent GI collection: shadow-casting flags do not select reflectors.
+	struct RaytracingGIInstance {
+		RID multimesh;
+		uint32_t element = 0;
+		// A complete, contiguous collector expansion. Only its first element
+		// carries a count greater than one; zero generation forbids group reuse.
+		uint64_t group_generation = 0;
+		uint32_t group_count = 1;
+		AABB world_bounds;
+		RID instance;
+		RID mesh;
+		RID mesh_instance;
+		Transform3D transform;
+		RID material_override;
+		Vector<RID> materials;
+		int32_t uniforms_offset = -1;
+		uint32_t shadow_surface_mask = 0xFFFFFFFF;
+		uint32_t layer_mask = 0xFFFFFFFF;
+	};
+
+	// How a directional light's casters are bounded. A sun has no range, so the
+	// structure is bounded by the visible frustum swept towards the light, and
+	// by a policy for scattered geometry which would otherwise flood it. Both
+	// are project settings so they can scale with the graphics options.
+	enum RaytracedScatterMode {
+		RAYTRACED_SCATTER_DISABLED,
+		RAYTRACED_SCATTER_NEAR_CAMERA,
+		RAYTRACED_SCATTER_FULL_DISTANCE,
+	};
+	// Supplied once for this view. A disabled effect and an ineligible auxiliary
+	// view have different lifetimes. Only the latter retains its GI resources.
+	struct RaytracingView {
+		bool shadows = false;
+		bool directional = false;
+		float caster_scale = 0.0f;
+		RaytracedScatterMode scatter_mode = RAYTRACED_SCATTER_DISABLED;
+		float scatter_distance = 0.0f;
+		bool gi_enabled = false;
+		bool gi_eligible = false;
+		bool source_materials = false;
+		bool exclusion_reports = false;
+		real_t gi_distance = 1.0;
+	};
+
+	virtual bool uses_raytracing_buffers() const { return false; }
+	virtual bool get_raytracing_view(RID p_environment, const Ref<RenderSceneBuffers> &p_buffers, bool p_orthogonal, RaytracingView &r_view) { return false; }
+	virtual void set_amd_gi_collection_diagnostics(const Ref<RenderSceneBuffers> &p_buffers, const Dictionary &p_diagnostics) {}
+	virtual void update_raytracing_scene(const RaytracingView &p_view, const LocalVector<RaytracingInstance> &p_instances, const LocalVector<RaytracingGIInstance> &p_gi_instances, const LocalVector<RID> &p_gi_lights, const Vector<RID> &p_preparation_materials, bool p_preparation_hold) {}
+
 	virtual void render_scene(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, const CameraData *p_prev_camera_data, const PagedArray<RenderGeometryInstance *> &p_instances, const PagedArray<RID> &p_lights, const PagedArray<RID> &p_reflection_probes, const PagedArray<RID> &p_voxel_gi_instances, const PagedArray<RID> &p_decals, const PagedArray<RID> &p_lightmaps, const PagedArray<RID> &p_fog_volumes, RID p_environment, RID p_camera_attributes, RID p_compositor, RID p_shadow_atlas, RID p_occluder_debug_tex, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, const RenderShadowData *p_render_shadows, int p_render_shadow_count, const RenderSDFGIData *p_render_sdfgi_regions, int p_render_sdfgi_region_count, float p_window_output_max_value, const RenderSDFGIUpdateData *p_sdfgi_update_data = nullptr, RenderingServerTypes::RenderInfo *r_render_info = nullptr) = 0;
 
 	virtual void render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) = 0;

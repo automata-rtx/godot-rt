@@ -3277,6 +3277,10 @@
 		<member name="rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality.mobile" type="int" setter="" getter="" default="0">
 			Lower-end override for [member rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality] on mobile devices, due to performance concerns or driver support.
 		</member>
+		<member name="rendering/lights_and_shadows/raytraced_shadows/enabled" type="bool" setter="" getter="" default="false">
+			Reserves ray tracing access to mesh buffers on devices with ray queries and buffer device addresses. This startup setting is shared by the fork's ray-traced shadows and global illumination. Restart after changing it.
+			[b]Note:[/b] A build must also include a lighting feature that uses this data to produce a visible effect.
+		</member>
 		<member name="rendering/lights_and_shadows/tighter_shadow_caster_culling" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], items that cannot cast shadows into the view frustum will not be rendered into shadow maps.
 			This can increase performance.

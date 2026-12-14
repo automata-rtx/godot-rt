@@ -1793,6 +1793,10 @@ RendererSceneRenderRD::RendererSceneRenderRD() {
 }
 
 void RendererSceneRenderRD::init() {
+	rt_buffers_available = RendererRD::RaytracingGeometry::is_enabled() &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
+
 	max_cluster_elements = get_max_elements();
 	RendererRD::LightStorage::get_singleton()->set_max_cluster_elements(max_cluster_elements);
 
@@ -1893,6 +1897,12 @@ void RendererSceneRenderRD::init() {
 }
 
 RendererSceneRenderRD::~RendererSceneRenderRD() {
+	// Forward+ has already released the client TLAS and any borrowed handles.
+	if (rt_geometry) {
+		memdelete(rt_geometry);
+		rt_geometry = nullptr;
+	}
+
 	memdelete(forward_id_storage);
 
 	memdelete(bokeh_dof);

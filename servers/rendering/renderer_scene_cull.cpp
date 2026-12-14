@@ -860,6 +860,9 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 
 	if (instance->scenario) {
 		instance->scenario->instances.remove(&instance->scenario_item);
+		instance->scenario->gi_order_dirty = true;
+		// Never leave a removed/freed instance pointer in the retained list.
+		instance->scenario->gi_ordered_instances.clear();
 
 		if (instance->indexer_id.is_valid()) {
 			_unpair_instance(instance);
@@ -927,6 +930,7 @@ void RendererSceneCull::instance_set_scenario(RID p_instance, RID p_scenario) {
 		instance->scenario = scenario;
 
 		scenario->instances.add(&instance->scenario_item);
+		scenario->gi_order_dirty = true;
 
 		switch (instance->base_type) {
 			case RSE::INSTANCE_LIGHT: {
@@ -3497,6 +3501,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 	}
 
+	RendererSceneRender::RaytracingView rt_view;
+	if (p_reflection_probe.is_null() && scene_render->get_raytracing_view(p_environment, p_render_buffers, p_camera_data->is_orthogonal, rt_view)) {
+		_collect_raytracing_scene(scenario, p_camera_data, p_render_buffers, p_visible_layers, rt_view);
+	}
+
 	//render shadows
 
 	max_shadows_used = 0;
@@ -4221,6 +4230,11 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 
 			bool can_cast_shadows = true;
 			bool is_animated = false;
+			// Surfaces that can write a shadow. Read only by the raytraced path,
+			// which decides once per surface as it builds the structure rather
+			// than per draw.
+			const bool collect_rt_mask = scene_render->uses_raytracing_buffers();
+			uint32_t caster_surface_mask = 0xFFFFFFFF;
 
 			p_instance->instance_uniforms.materials_start();
 
@@ -4231,6 +4245,10 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 			if (p_instance->material_override.is_valid()) {
 				if (!RSG::material_storage->material_casts_shadows(p_instance->material_override)) {
 					can_cast_shadows = false;
+				}
+				if (collect_rt_mask && RSG::material_storage->material_shadow_casting_disabled(p_instance->material_override)) {
+					// An override replaces every surface, so it decides for all of them.
+					caster_surface_mask = 0;
 				}
 				is_animated = RSG::material_storage->material_is_animated(p_instance->material_override);
 				p_instance->instance_uniforms.materials_append(p_instance->material_override);
@@ -4282,6 +4300,9 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 								if (RSG::material_storage->material_casts_shadows(mat)) {
 									cast_shadows = true;
 								}
+								if (collect_rt_mask && i < 32 && RSG::material_storage->material_shadow_casting_disabled(mat)) {
+									caster_surface_mask &= ~(uint32_t(1) << i);
+								}
 								if (RSG::material_storage->material_is_animated(mat)) {
 									is_animated = true;
 								}
@@ -4320,6 +4341,10 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 									cast_shadows = true;
 								}
 
+								if (collect_rt_mask && i < 32 && RSG::material_storage->material_shadow_casting_disabled(mat)) {
+									caster_surface_mask &= ~(uint32_t(1) << i);
+								}
+
 								if (RSG::material_storage->material_is_animated(mat)) {
 									is_animated = true;
 								}
@@ -4343,6 +4368,9 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				p_instance->instance_uniforms.materials_append(p_instance->material_overlay);
 			}
 
+			// A material change can move individual caster bits while the instance
+			// remains a caster. Publish the mask independently of light dirtiness.
+			geom->shadow_caster_surface_mask = caster_surface_mask;
 			if (can_cast_shadows != geom->can_cast_shadows) {
 				//ability to cast shadows change, let lights now
 				for (const Instance *E : geom->lights) {

@@ -44,6 +44,7 @@
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_device_graph.h"
+#include "servers/rendering/rendering_device_tlas_update.h"
 
 class RDTextureFormat;
 class RDTextureView;
@@ -1353,6 +1354,20 @@ private:
 
 		// --- Top Level ---
 		uint32_t max_instance_count = 0;
+		bool allow_update = false;
+		RenderingDeviceTLASUpdateState update_state;
+
+		// CPU preparation only: GPU builds still receive a complete, separately
+		// reserved upload range and the complete BLAS tracker list every time.
+		struct CachedInstance {
+			RID blas;
+			RDD::AccelerationStructureInstance driver_instance;
+		};
+		LocalVector<CachedInstance> cached_instances;
+		LocalVector<uint8_t> cached_instance_bytes;
+		LocalVector<RDG::ResourceTracker *> cached_blas_trackers;
+		bool instance_cache_valid = false;
+		bool cached_instances_all_active = false;
 
 		struct InstanceBuffer {
 			RDD::BufferID driver_id;
@@ -1384,6 +1399,10 @@ public:
 	};
 
 	RID blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags);
+	// An acceleration structure is freed implicitly when a buffer it was built
+	// from is freed, so an owner that outlives its source geometry has to be
+	// able to ask whether its handle is still live before releasing it.
+	bool acceleration_structure_is_valid(RID p_acceleration_structure);
 	RID tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags);
 
 	typedef int64_t HitShaderBindingTableRange;
@@ -1398,7 +1417,7 @@ public:
 	};
 
 	Error blas_build(RID p_blas);
-	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances);
+	Error tlas_build(RID p_tlas, Span<AccelerationStructureInstance> p_instances, bool p_update = false);
 
 private:
 	/**********************************/
@@ -1693,6 +1712,31 @@ public:
 	void compute_list_dispatch(ComputeListID p_list, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups);
 	void compute_list_dispatch_threads(ComputeListID p_list, uint32_t p_x_threads, uint32_t p_y_threads, uint32_t p_z_threads);
 	void compute_list_dispatch_indirect(ComputeListID p_list, RID p_buffer, uint32_t p_offset);
+	// Native BDA consumers must declare reads which descriptors cannot track.
+	// Applies to this list segment; declare again after compute_list_add_barrier.
+	void compute_list_add_buffer_read(ComputeListID p_list, RID p_buffer);
+	// Native-only batch for repeatedly declaring the same BDA source buffers.
+	// Stores full RIDs and their validated owner type, never borrowed pointers.
+	class BufferReadGroup {
+		friend class RenderingDevice;
+		enum OwnerType : uint8_t { VERTEX,
+			INDEX,
+			UNIFORM,
+			STORAGE };
+		struct Entry {
+			RID buffer;
+			OwnerType owner;
+		};
+		ObjectID device;
+		LocalVector<Entry> entries;
+
+	public:
+		BufferReadGroup() = default;
+	};
+	Error buffer_read_group_prepare(BufferReadGroup &r_group, Span<RID> p_buffers);
+	// Every replay validates RID generations and uses current transfer/tracker state.
+	// A failure must prevent the caller's following dispatch.
+	Error compute_list_add_buffer_read_group(ComputeListID p_list, const BufferReadGroup &p_group, bool p_validate = false);
 	void compute_list_add_barrier(ComputeListID p_list);
 
 	void compute_list_end();
