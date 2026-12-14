@@ -344,6 +344,8 @@ public:
 
 		List<Instance *> directional_lights;
 		RID environment;
+		Vector<RID> amd_gi_preparation_materials;
+		bool amd_gi_preparation_hold = false;
 		RID fallback_environment;
 		RID camera_attributes;
 		RID compositor;
@@ -353,6 +355,10 @@ public:
 		HashMap<RID, uint64_t> viewport_visibility_masks;
 
 		SelfList<Instance>::List instances;
+		// Membership/order only: eligibility and dynamic values are read every
+		// update. Retaining all instances also handles base-type changes in place.
+		LocalVector<Instance *> gi_ordered_instances;
+		bool gi_order_dirty = true;
 
 		LocalVector<RID> dynamic_lights;
 
@@ -485,6 +491,10 @@ public:
 		Vector<Color> lightmap_target_sh; //target is used for incrementally changing the SH over time, this avoids pops in some corner cases and when going interior <-> exterior
 
 		uint64_t last_frame_pass;
+
+		// Marks that this instance was already gathered as a raytraced shadow
+		// caster this frame; the gather queries once per light and lights overlap.
+		uint64_t rt_caster_pass = 0;
 
 		uint64_t version; // changes to this, and changes to base increase version
 
@@ -623,10 +633,42 @@ public:
 	void _instance_queue_update(Instance *p_instance, bool p_update_aabb, bool p_update_dependencies = false) const;
 
 	struct InstanceGeometryData : public InstanceBaseData {
+		struct RTMultiMeshElement {
+			Transform3D transform;
+			AABB bounds;
+		};
+		struct RTMultiMeshExpansion {
+			RID multimesh, mesh;
+			uint64_t revision = 0;
+			uint64_t generation = 0;
+			Transform3D parent_transform;
+			AABB mesh_bounds;
+			LocalVector<RTMultiMeshElement> elements;
+			bool prepare(RID p_multimesh, RID p_mesh, uint64_t p_revision, const Transform3D &p_transform, const AABB &p_bounds, uint32_t p_count);
+		};
+		// Value-only data; instance eligibility, masks and material state remain
+		// live. Base-data destruction releases this when the instance changes type.
+		RTMultiMeshExpansion *rt_multimesh_expansion = nullptr;
+		RTMultiMeshExpansion *get_rt_multimesh_expansion() {
+			if (!rt_multimesh_expansion) {
+				rt_multimesh_expansion = memnew(RTMultiMeshExpansion);
+			}
+			return rt_multimesh_expansion;
+		}
+		~InstanceGeometryData() override {
+			if (rt_multimesh_expansion) {
+				memdelete(rt_multimesh_expansion);
+			}
+		}
 		RenderGeometryInstance *geometry_instance = nullptr;
 		HashSet<Instance *> lights;
 		bool can_cast_shadows;
 		bool material_is_animated;
+		// One bit per mesh surface, set when that surface can write a shadow.
+		// Surfaces past the thirty-second are assumed to cast. Only the raytraced
+		// path reads this: the shadow map path makes the same decision per draw,
+		// where it has the material in hand anyway.
+		uint32_t shadow_caster_surface_mask = 0xFFFFFFFF;
 		uint32_t projector_count = 0;
 		uint32_t softshadow_count = 0;
 
@@ -635,6 +677,8 @@ public:
 		HashSet<Instance *> voxel_gi_instances;
 		HashSet<Instance *> lightmap_captures;
 
+		InstanceGeometryData(const InstanceGeometryData &) = delete;
+		InstanceGeometryData &operator=(const InstanceGeometryData &) = delete;
 		InstanceGeometryData() {
 			can_cast_shadows = true;
 			material_is_animated = true;
@@ -1009,6 +1053,18 @@ public:
 	InstanceCullResult scene_cull_result;
 	LocalVector<InstanceCullResult> scene_cull_result_threads;
 
+	// Non-frustum-culled mesh list handed to the raytracing acceleration structure
+	// builder. Kept as a member so it is not reallocated every frame.
+	LocalVector<RendererSceneRender::RaytracingInstance> rt_instance_scratch;
+	// AMD collection keeps complete unchanged MultiMesh ranges in place. A
+	// per-pass cursor replaces changed prefixes and trims the previous tail.
+	LocalVector<RendererSceneRender::RaytracingGIInstance> gi_instance_scratch;
+	LocalVector<RID> gi_light_scratch;
+	LocalVector<Instance *> rt_caster_scratch;
+	LocalVector<AABB> rt_light_bounds_scratch;
+	LocalVector<AABB> rt_directional_bounds_scratch;
+	uint64_t rt_caster_pass_counter = 0;
+
 	RendererSceneRender::RenderShadowData render_shadow_data[MAX_UPDATE_SHADOWS];
 	uint32_t max_shadows_used = 0;
 
@@ -1160,6 +1216,7 @@ public:
 
 	bool _render_reflection_probe_step(Instance *p_instance, int p_step);
 
+	void _collect_raytracing_scene(Scenario *scenario, const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, uint32_t p_visible_layers, const RendererSceneRender::RaytracingView &p_view);
 	void _render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows = true, RenderingServerTypes::RenderInfo *r_render_info = nullptr);
 	void render_empty_scene(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_scenario, RID p_shadow_atlas, float p_window_output_max_value);
 

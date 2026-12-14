@@ -2444,6 +2444,7 @@ void MaterialStorage::_material_uniform_set_erased(void *p_material) {
 
 void MaterialStorage::_material_queue_update(Material *material, bool p_uniform, bool p_texture) {
 	MutexLock lock(material_update_list_mutex);
+	material->content_revision++;
 	material->uniform_dirty = material->uniform_dirty || p_uniform;
 	material->texture_dirty = material->texture_dirty || p_texture;
 
@@ -2650,6 +2651,21 @@ bool MaterialStorage::material_casts_shadows(RID p_material) {
 		}
 	}
 	return true; //by default everything casts shadows
+}
+
+bool MaterialStorage::material_shadow_casting_disabled(RID p_material) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	if (material == nullptr || material->shader == nullptr || material->shader->data == nullptr) {
+		return false;
+	}
+	if (material->shader->data->casts_shadows()) {
+		return false;
+	}
+	// A later pass that does cast covers for one that does not.
+	if (material->next_pass.is_valid()) {
+		return material_shadow_casting_disabled(material->next_pass);
+	}
+	return true;
 }
 
 RSE::CullMode RendererRD::MaterialStorage::material_get_cull_mode(RID p_material) const {

@@ -41,6 +41,7 @@
 #include "servers/rendering/renderer_rd/effects/tone_mapper.h"
 #include "servers/rendering/renderer_rd/effects/vrs.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
+#include "servers/rendering/renderer_rd/environment/rt_geometry.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
@@ -57,6 +58,35 @@
 class RendererSceneRenderRD : public RendererSceneRender, public RenderingShaderLibrary {
 	friend RendererRD::SkyRD;
 	friend RendererRD::GI;
+
+public:
+	// The renderer owns the one shared geometry cache. The clients own their
+	// distinct TLAS and policy. Fetch them synchronously, never cache their pointers.
+	class RTShadowClient {
+	public:
+		virtual void configure_shadows(RaytracingView &r_view) const = 0;
+		virtual void update_shadows(RendererRD::RaytracingGeometry &p_geometry, const LocalVector<RaytracingInstance> &p_instances) = 0;
+		virtual ~RTShadowClient() = default;
+	};
+
+	class RTGIClient {
+	public:
+		virtual void configure_gi(RaytracingView &r_view) const = 0;
+		virtual void update_gi(RendererRD::RaytracingGeometry &p_geometry, const LocalVector<RaytracingGIInstance> &p_instances, const LocalVector<RID> &p_lights, const Vector<RID> &p_preparation_materials, bool p_preparation_hold) = 0;
+		virtual void suspend_gi() = 0;
+		virtual void release_gi() = 0;
+		virtual void poll_idle_pipelines() = 0;
+		virtual ~RTGIClient() = default;
+	};
+
+protected:
+	virtual RTShadowClient *_get_rt_shadow_client() { return nullptr; }
+	virtual RTGIClient *_get_rt_gi_client() { return nullptr; }
+
+private:
+	RendererRD::RaytracingGeometry *rt_geometry = nullptr;
+	bool rt_buffers_available = false;
+	bool rt_gi_has_scene = false;
 
 protected:
 	RendererRD::ForwardIDStorage *forward_id_storage = nullptr;
@@ -355,6 +385,10 @@ public:
 	virtual bool is_dynamic_gi_supported() const;
 	virtual bool is_volumetric_supported() const;
 	virtual uint32_t get_max_elements() const;
+
+	bool uses_raytracing_buffers() const override final { return rt_buffers_available; }
+	bool get_raytracing_view(RID p_environment, const Ref<RenderSceneBuffers> &p_buffers, bool p_orthogonal, RaytracingView &r_view) override final;
+	void update_raytracing_scene(const RaytracingView &p_view, const LocalVector<RaytracingInstance> &p_instances, const LocalVector<RaytracingGIInstance> &p_gi_instances, const LocalVector<RID> &p_gi_lights, const Vector<RID> &p_preparation_materials, bool p_preparation_hold) override final;
 
 	void init();
 

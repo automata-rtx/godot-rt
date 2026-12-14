@@ -1126,7 +1126,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD: {
 				const RecordedTopLevelAccelerationStructureBuildCommand *tlas_build_command = reinterpret_cast<const RecordedTopLevelAccelerationStructureBuildCommand *>(command);
-				driver->command_build_tlas(r_command_buffer, tlas_build_command->acceleration_structure, tlas_build_command->scratch_buffer, tlas_build_command->instance_buffer, tlas_build_command->instance_offset, tlas_build_command->instance_count);
+				driver->command_build_tlas(r_command_buffer, tlas_build_command->acceleration_structure, tlas_build_command->scratch_buffer, tlas_build_command->instance_buffer, tlas_build_command->instance_offset, tlas_build_command->instance_count, tlas_build_command->update);
 			} break;
 			case RecordedCommand::TYPE_BUFFER_CLEAR: {
 				const RecordedBufferClearCommand *buffer_clear_command = reinterpret_cast<const RecordedBufferClearCommand *>(command);
@@ -1854,7 +1854,7 @@ void RenderingDeviceGraph::add_blas_build(RDD::AccelerationStructureID p_acceler
 	_add_command_to_graph(trackers.ptr(), usages.ptr(), usages.size(), command_index, command);
 }
 
-void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers) {
+void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceleration_structure, RDD::BufferID p_scratch_buffer, RDD::BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count, ResourceTracker *p_dst_tracker, VectorView<ResourceTracker *> p_src_trackers, bool p_update) {
 	int32_t command_index;
 	RecordedTopLevelAccelerationStructureBuildCommand *command = static_cast<RecordedTopLevelAccelerationStructureBuildCommand *>(_allocate_command(sizeof(RecordedTopLevelAccelerationStructureBuildCommand), command_index));
 	command->type = RecordedCommand::TYPE_TOP_LEVEL_ACCELERATION_STRUCTURE_BUILD;
@@ -1864,6 +1864,7 @@ void RenderingDeviceGraph::add_tlas_build(RDD::AccelerationStructureID p_acceler
 	command->instance_buffer = p_instance_buffer;
 	command->instance_offset = p_instance_offset;
 	command->instance_count = p_instance_count;
+	command->update = p_update;
 
 	thread_local LocalVector<ResourceTracker *> trackers;
 	thread_local LocalVector<ResourceUsage> usages;
@@ -2139,9 +2140,21 @@ void RenderingDeviceGraph::add_compute_list_usage(ResourceTracker *p_tracker, Re
 		compute_instruction_list.command_tracker_usages.push_back(p_usage);
 		p_tracker->compute_list_index = compute_instruction_list.index;
 		p_tracker->compute_list_usage = p_usage;
+	} else if ((p_usage == RESOURCE_USAGE_INDIRECT_BUFFER_READ && (p_tracker->compute_list_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ || p_tracker->compute_list_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE)) ||
+			(p_tracker->compute_list_usage == RESOURCE_USAGE_INDIRECT_BUFFER_READ && (p_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ || p_usage == RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE))) {
+		// A shader may read/write the same buffer that supplies its dispatch
+		// arguments. Keep both accesses in the dependency instead of dropping
+		// the indirect read (which executes before the compute shader stage).
+		p_tracker->compute_list_usage = RESOURCE_USAGE_GENERAL;
+		for (uint32_t i = 0; i < compute_instruction_list.command_trackers.size(); i++) {
+			if (compute_instruction_list.command_trackers[i] == p_tracker) {
+				compute_instruction_list.command_tracker_usages[i] = RESOURCE_USAGE_GENERAL;
+				break;
+			}
+		}
 	}
 #ifdef DEV_ENABLED
-	else if (p_tracker->compute_list_usage != p_usage) {
+	else if (p_tracker->compute_list_usage != p_usage && p_tracker->compute_list_usage != RESOURCE_USAGE_GENERAL) {
 		ERR_FAIL_MSG(vformat("Tracker can't have more than one type of usage in the same compute list. Compute list usage is %s and the requested usage is %s.", _usage_to_string(p_tracker->compute_list_usage), _usage_to_string(p_usage)));
 	}
 #endif
