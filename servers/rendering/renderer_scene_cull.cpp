@@ -3506,6 +3506,50 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		_collect_raytracing_scene(scenario, p_camera_data, p_render_buffers, p_visible_layers, rt_view);
 	}
 
+	/* RAYTRACED SHADOWS: DECIDE WHICH LIGHTS GIVE UP THEIR SHADOW MAP */
+
+	// Decided here, once, rather than re-derived by the shadow atlas and the
+	// light buffer independently: those two visit lights in different orders and
+	// answer to different conditions, and a light that one of them thinks is
+	// raytraced while the other does not would end up with no shadow at all.
+	{
+		const bool mask_available = !p_reflection_probe.is_valid() &&
+				scene_render->is_raytraced_shadow_mask_available(p_render_buffers);
+		const uint32_t max_raytraced = RSG::light_storage->light_get_max_raytraced_shadows();
+		uint32_t raytraced_used = 0;
+
+		// Directional lights first, and outside the positional loop, because they
+		// are never in scene_cull_result.lights: they have no bounds to cull
+		// against (light_get_aabb returns an empty AABB for them) and live in
+		// scenario->directional_lights instead. Deciding them first also means the
+		// sun holds a mask slot before the lamps compete for what is left, which
+		// matches the order the trace itself prefers.
+		for (Instance *directional : scenario->directional_lights) {
+			InstanceLightData *light = static_cast<InstanceLightData *>(directional->base_data);
+			if (light == nullptr) {
+				continue;
+			}
+			const bool visible = directional->visible && (directional->layer_mask & p_visible_layers);
+			bool raytraced = visible && mask_available && p_using_shadows && raytraced_used < max_raytraced &&
+					RSG::light_storage->light_instance_can_use_raytraced_shadows(light->instance);
+			if (raytraced) {
+				raytraced_used++;
+			}
+			RSG::light_storage->light_instance_set_raytraced_shadow(light->instance, raytraced);
+		}
+
+		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
+			InstanceLightData *light = static_cast<InstanceLightData *>(scene_cull_result.lights[i]->base_data);
+
+			bool raytraced = mask_available && p_using_shadows && raytraced_used < max_raytraced &&
+					RSG::light_storage->light_instance_can_use_raytraced_shadows(light->instance);
+			if (raytraced) {
+				raytraced_used++;
+			}
+			RSG::light_storage->light_instance_set_raytraced_shadow(light->instance, raytraced);
+		}
+	}
+
 	//render shadows
 
 	max_shadows_used = 0;
@@ -3515,11 +3559,24 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		// Directional Shadows
 
 		for (uint32_t i = 0; i < cull.shadow_count; i++) {
+			// A raytraced sun reads its surface shadow from the screen space mask,
+			// so nothing samples the cascades it would render into. The same
+			// question the positional loop below asks, asked here.
+			//
+			// The cascade TRANSFORMS are still set either way, and deliberately:
+			// the split distances they carry are what fade_from and fade_to are
+			// derived from, and the raytraced path reads those to know where its
+			// own shadow has to fade out. Skipping the setup as well would leave
+			// the sun with no range at all.
+			const RID directional_instance = cull.shadows[i].light_instance;
+			const bool skip_atlas = RSG::light_storage->light_instance_has_raytraced_shadow(directional_instance) &&
+					!RSG::light_storage->light_instance_needs_shadow_map(directional_instance);
+
 			for (uint32_t j = 0; j < cull.shadows[i].cascade_count; j++) {
 				const Cull::Shadow::Cascade &c = cull.shadows[i].cascades[j];
 				//			print_line("shadow " + itos(i) + " cascade " + itos(j) + " elements: " + itos(c.cull_result.size()));
 				RSG::light_storage->light_instance_set_shadow_transform(cull.shadows[i].light_instance, c.projection, c.transform, c.zfar, c.split, j, c.shadow_texel_size, c.bias_scale, c.range_begin, c.uv_scale);
-				if (max_shadows_used == MAX_UPDATE_SHADOWS) {
+				if (skip_atlas || max_shadows_used == MAX_UPDATE_SHADOWS) {
 					continue;
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
@@ -3530,6 +3587,9 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 
 		// Positional Shadows
+		uint32_t dbg_raytraced_lights = 0;
+		uint32_t dbg_shadow_maps_rendered = 0;
+
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 
@@ -3538,6 +3598,18 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 
 			InstanceLightData *light = static_cast<InstanceLightData *>(ins->base_data);
+
+			// A raytraced light reads its shadow from the screen-space mask, so
+			// neither an atlas quadrant nor a shadow map render is any use to it,
+			// unless it was asked for one anyway: volumetric fog and subsurface
+			// transmittance sample a shadow map by construction, and a screen
+			// space mask cannot answer for a froxel or a point under a surface.
+			if (RSG::light_storage->light_instance_has_raytraced_shadow(light->instance)) {
+				dbg_raytraced_lights++;
+				if (!RSG::light_storage->light_instance_needs_shadow_map(light->instance)) {
+					continue;
+				}
+			}
 
 			if (!RSG::light_storage->light_instance_is_shadow_visible_at_position(light->instance, camera_position)) {
 				continue;
@@ -3672,11 +3744,22 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				if (_light_instance_update_shadow(ins, p_camera_data->main_transform, p_camera_data->main_projection, p_camera_data->is_orthogonal, p_camera_data->vaspect, p_shadow_atlas, scenario, p_screen_mesh_lod_threshold, p_visible_layers)) {
 					light->make_shadow_dirty();
 				}
+				dbg_shadow_maps_rendered++;
 				RENDER_TIMESTAMP("< Render Light3D " + itos(i));
 			} else {
 				if (redraw) {
 					light->make_shadow_dirty();
 				}
+			}
+		}
+
+		if (scene_render->is_raytracing_debug_enabled()) {
+			static String last;
+			String cur = vformat("RT_DEBUG shadows: positional_lights=%d raytraced=%d shadow_maps_rendered=%d",
+					(int)scene_cull_result.lights.size(), (int)dbg_raytraced_lights, (int)dbg_shadow_maps_rendered);
+			if (cur != last) {
+				last = cur;
+				print_line(cur);
 			}
 		}
 	}

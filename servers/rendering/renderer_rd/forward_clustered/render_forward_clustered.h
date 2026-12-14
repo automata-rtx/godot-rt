@@ -35,9 +35,11 @@
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/rt_shadows.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+#include "servers/rendering/renderer_rd/environment/rt_scene.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
@@ -47,6 +49,16 @@
 #endif
 
 #define RB_SCOPE_FORWARD_CLUSTERED SNAME("forward_clustered")
+#define RB_SCOPE_RT_SHADOWS SNAME("rt_shadows")
+#define RB_TEX_RT_SHADOW_MASK SNAME("rt_shadow_mask")
+#define RB_TEX_RT_SHADOW_INDEX SNAME("rt_shadow_index")
+#define RB_TEX_RT_RAW_HIT_DISTANCE SNAME("rt_raw_hit_distance")
+#define RB_TEX_RT_DENOISE_A SNAME("rt_denoise_a")
+#define RB_TEX_RT_DENOISE_B SNAME("rt_denoise_b")
+#define RB_TEX_RT_HISTORY_VISIBILITY SNAME("rt_history_visibility")
+#define RB_TEX_RT_HISTORY_INDEX SNAME("rt_history_index")
+#define RB_TEX_RT_HISTORY_META SNAME("rt_history_meta")
+#define RB_TEX_RT_HISTORY_LENGTH SNAME("rt_history_length")
 
 #define RB_TEX_SPECULAR SNAME("specular")
 #define RB_TEX_SPECULAR_MSAA SNAME("specular_msaa")
@@ -57,7 +69,19 @@
 
 namespace RendererSceneRenderImplementation {
 
-class RenderForwardClustered : public RendererSceneRenderRD {
+class RenderForwardClustered : public RendererSceneRenderRD, private RendererSceneRenderRD::RTShadowClient {
+	RendererRD::RaytracingScene *raytracing_scene = nullptr;
+	RendererRD::RTShadows *rt_shadows = nullptr;
+	RID rt_shadow_index_fallback;
+
+	RendererSceneRenderRD::RTShadowClient *_get_rt_shadow_client() override { return is_raytracing_scene_available() ? this : nullptr; }
+	void configure_shadows(RaytracingView &r_view) const override;
+	void update_shadows(RendererRD::RaytracingGeometry &p_geometry, const LocalVector<RaytracingInstance> &p_instances) override;
+	bool is_raytracing_scene_available() const override;
+	bool is_raytracing_debug_enabled() const override { return RendererRD::RaytracingScene::debug_enabled(); }
+	bool is_raytraced_directional_available() const override;
+	bool is_raytraced_shadow_mask_available(const Ref<RenderSceneBuffers> &p_buffers) const override;
+
 	friend SceneShaderForwardClustered;
 
 	enum {
@@ -795,7 +819,9 @@ private:
 	void _process_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections);
 	void _process_ssil(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections, const Transform3D &p_transform);
 	void _process_ssr(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_slices, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_transform);
-	void _process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const RenderShadowData *p_render_shadows, float p_taa_frame_count);
+	bool _ensure_rt_shadow_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, const Size2i &p_size, bool p_denoise, RendererRD::RTShadows::Buffers &r_buffers);
+	void _pre_opaque_render_rt_shadows(RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &rb, const Ref<RenderBufferDataForwardClustered> &rb_data, const RendererRD::RTShadows::PreparedFrame *p_prepared_frame = nullptr, bool p_history_valid = true);
+	void _process_sscs(const RenderDataRD *p_render_data);
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
 	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);

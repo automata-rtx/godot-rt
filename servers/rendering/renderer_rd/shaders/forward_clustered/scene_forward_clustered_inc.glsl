@@ -492,6 +492,9 @@ layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
 layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
 
+layout(set = 1, binding = 39) uniform texture2D rt_shadow_mask;
+layout(set = 1, binding = 40) uniform utexture2D rt_shadow_index;
+
 #endif
 
 vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {

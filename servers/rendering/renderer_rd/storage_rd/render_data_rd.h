@@ -90,7 +90,13 @@ public:
 	LocalVector<int> cube_shadows;
 	LocalVector<int> shadows;
 	LocalVector<int> directional_shadows;
-	LocalVector<int> contact_shadows;
+	// Same order as DirectionalLightData::sscs_index. Independent of cascades.
+	bool collect_contact_shadows = false;
+	struct ContactShadow {
+		Vector3 direction;
+		float blur;
+	};
+	LocalVector<ContactShadow> contact_shadows;
 
 	/* GI info */
 	const RendererSceneRender::RenderSDFGIData *render_sdfgi_regions = nullptr;
