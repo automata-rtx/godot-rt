@@ -121,6 +121,9 @@ public:
 
 	/* SSAO */
 	void ssao_set_quality(RSE::EnvironmentSSAOQuality p_quality, bool p_half_size, float p_adaptive_target, int p_blur_passes, float p_fadeout_from, float p_fadeout_to);
+	bool ssao_is_half_size() const { return ssao_half_size; }
+	float ssao_get_fadeout_from() const { return ssao_fadeout_from; }
+	float ssao_get_fadeout_to() const { return ssao_fadeout_to; }
 
 	struct SSAORenderBuffers {
 		bool half_size = false;
