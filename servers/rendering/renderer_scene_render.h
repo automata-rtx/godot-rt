@@ -388,6 +388,10 @@ public:
 		real_t gi_distance = 1.0;
 	};
 
+	virtual bool is_raytracing_scene_available() const { return false; }
+	virtual bool is_raytracing_debug_enabled() const { return false; }
+	virtual bool is_raytraced_directional_available() const { return false; }
+	virtual bool is_raytraced_shadow_mask_available(const Ref<RenderSceneBuffers> &p_buffers) const { return false; }
 	virtual bool uses_raytracing_buffers() const { return false; }
 	virtual bool get_raytracing_view(RID p_environment, const Ref<RenderSceneBuffers> &p_buffers, bool p_orthogonal, RaytracingView &r_view) { return false; }
 	virtual void set_amd_gi_collection_diagnostics(const Ref<RenderSceneBuffers> &p_buffers, const Dictionary &p_diagnostics) {}

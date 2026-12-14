@@ -2425,7 +2425,42 @@ void fragment_shader(in SceneData scene_data) {
 
 				float shadow = 1.0;
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+				// Raytraced shadows replace the cascade maps for a sun granted a slot
+				// in the screen-space mask, on fragments that mask actually describes.
+				// A genuinely alpha blended fragment is not in the depth pre-pass the
+				// mask was traced from, so it falls through to the cascade path below,
+				// which samples an atlas only if one was really rendered and otherwise
+				// leaves the fragment lit.
+				bool rt_shadowed = false;
+				if (directional_lights.data[i].rt_slot < RT_SLOT_NONE && RT_MASK_ANSWERS_HERE) {
+					rt_shadowed = true;
+					if (directional_lights.data[i].shadow_opacity > 0.001) {
+						// Raw visibility, deliberately not faded by shadow_opacity here.
+						// The cascade path below does not fade either; both leave it to
+						// the single mix() the second directional loop performs on the
+						// unpacked byte. Fading here as well applied it twice, which is
+						// invisible at the default opacity of 1.0 -- mix(1, s, 1) is s --
+						// and wrong below it, a shadowed pixel losing light as opacity
+						// SQUARED. Measured in linear light: at 0.5 a raytraced sun took
+						// away 0.25 of the light its full shadow does where a shadow
+						// mapped one took away 0.50.
+						//
+						// Under vertex lighting that second loop is compiled out and the
+						// fade is lost, but it is lost for the cascade path in exactly
+						// the same way, so the two still agree.
+						//
+						// Raw is also what everything between here and the pack wants:
+						// the screen space min() below and the shadowmask crossfade both
+						// take a raw operand, and were comparing it against a lightened
+						// one for as long as the fade happened here.
+						//
+						// The guard stays: an opacity of zero has no shadow worth looking
+						// up, and skipping the lookup leaves the fragment lit.
+						shadow = rt_shadow_lookup(directional_lights.data[i].rt_slot);
+					}
+				}
+
+				if (!rt_shadowed && directional_lights.data[i].shadow_map_opacity > 0.001) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
@@ -2609,11 +2644,20 @@ void fragment_shader(in SceneData scene_data) {
 						}
 					}
 
+#undef BIAS_FUNC
+				} // shadows
+
+				// Runs for both paths. The hand off to a baked shadowmask is about
+				// where the sun stops being computed, not about how it was computed,
+				// so a raytraced sun has to reach it too.
+				if (directional_lights.data[i].shadow_opacity > 0.001) {
+					float sun_fade = smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z);
+
 					// Sample once. Fade with direct shadows before the baked-light handoff,
 					// or retain 4.8's independent contacts after the distance fade.
 					float contact = 1.0;
 					bool fade_contact = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_FADE_SSCS);
-					bool has_contact = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS) && directional_lights.data[i].sscs_index != 0xFFFFFFFFu;
+					bool has_contact = RT_MASK_ANSWERS_HERE && bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS) && directional_lights.data[i].sscs_index != 0xFFFFFFFFu;
 					if (has_contact) {
 #ifdef USE_MULTIVIEW
 						float sscs_layer = float(directional_lights.data[i].sscs_index * 2u + uint(ViewIndex));
@@ -2622,32 +2666,53 @@ void fragment_shader(in SceneData scene_data) {
 #endif // USE_MULTIVIEW
 						contact = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, sscs_layer), 0.0).r;
 						if (fade_contact) {
-							shadow = min(shadow, contact);
+							// The traced mask already includes the distance fade.
+							shadow = min(shadow, rt_shadowed ? mix(contact, 1.0, sun_fade) : contact);
 						}
 					}
 
 #ifdef USE_LIGHTMAP
 					if (shadowmask_mode == LIGHTMAP_SHADOWMASK_MODE_REPLACE) {
-						shadow = mix(shadow, shadowmask, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z)); //done with negative values for performance
+						if (rt_shadowed) {
+							// `shadow` is already mix(raw, 1, sun_fade) and this branch
+							// wants mix(raw, shadowmask, sun_fade). The two differ by
+							// exactly sun_fade * (1 - shadowmask), so the repair needs
+							// no division and no recovery of the raw value: it just
+							// replaces the 1 the trace faded toward with shadowmask.
+							// Left alone this crossfades toward fully lit and then
+							// toward the bake, so ground that is shadowed in BOTH shows
+							// a lit band across the window -- 0.25 at its middle.
+							shadow = clamp(shadow - sun_fade * (1.0 - shadowmask), 0.0, 1.0);
+						} else {
+							shadow = mix(shadow, shadowmask, sun_fade);
+						}
 					} else if (shadowmask_mode == LIGHTMAP_SHADOWMASK_MODE_OVERLAY) {
-						shadow = shadowmask * mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z)); //done with negative values for performance
+						// Same reasoning: on a raytraced sun the mix() this branch
+						// would apply is already inside `shadow`, so applying it again
+						// only reaches fully lit sooner.
+						shadow = shadowmask * (rt_shadowed ? shadow : mix(shadow, 1.0, sun_fade));
 					} else {
 #endif
-						shadow = mix(shadow, 1.0, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z)); //done with negative values for performance
+						// Not applied to a raytraced sun: the trace already faded its
+						// visibility to fully lit across this same window, using the
+						// negation of these very numbers, so that the mask the denoiser
+						// filters and reprojects is continuous. Doing it twice would
+						// only reach the same 1.0 sooner.
+						if (!rt_shadowed) {
+							shadow = mix(shadow, 1.0, sun_fade);
+						}
 #ifdef USE_LIGHTMAP
 					}
 #endif
+
+					if (has_contact && !fade_contact) {
+						shadow = min(shadow, contact);
+					}
 
 #ifdef USE_VERTEX_LIGHTING
 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
 					direct_specular_light *= mix(1.0, shadow, specular_light_interp.a);
 #endif
-
-#undef BIAS_FUNC
-
-					if (has_contact && !fade_contact) {
-						shadow = min(shadow, contact);
-					}
 				} // shadows
 
 				if (i < 4) {
@@ -2689,7 +2754,12 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef LIGHT_TRANSMITTANCE_USED
 			float transmittance_z = transmittance_depth;
 #ifndef SHADOWS_DISABLED
-			if (directional_lights.data[i].shadow_opacity > 0.001) {
+			// shadow_map_opacity, not shadow_opacity: transmittance needs a depth
+			// from the light's point of view to measure thickness with, which a
+			// screen-space mask cannot give it. A raytraced sun only has a map here if
+			// it was asked to keep one, and its transmittance falls back to the
+			// material's own depth otherwise.
+			if (directional_lights.data[i].shadow_map_opacity > 0.001) {
 				float depth_z = -vertex.z;
 
 				if (depth_z < directional_lights.data[i].shadow_split_offsets.x) {

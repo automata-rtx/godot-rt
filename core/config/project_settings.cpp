@@ -1873,6 +1873,63 @@ ProjectSettings::ProjectSettings() {
 #ifdef RD_ENABLED
 	// All ray-query clients need legal mesh buffers from their first upload.
 	GLOBAL_DEF_RST_BASIC("rendering/lights_and_shadows/raytraced_shadows/enabled", false);
+	GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/samples_per_light", PROPERTY_HINT_RANGE, "1,16,1"), 1);
+	// Shortens every shadow ray, trading distant occlusion for traversal time.
+	// ZERO MEANS UNLIMITED, not "no rays": the ray still runs the full distance
+	// to its light.
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/raytraced_shadows/max_ray_distance", PROPERTY_HINT_RANGE, "0,4096,0.1,or_greater,suffix:m"), 0.0);
+	// Scales every raytraced light's emitter size, and the sun's angular radius,
+	// on the way into the trace. A quality dial for weak hardware: soft shadows
+	// cost more than hard ones for reasons that survive the sample count staying
+	// at one -- the rays of neighboring pixels aim at different points on the
+	// emitter and diverge through the structure, the penumbra the trace measures
+	// is what opens the denoiser's spatial filter, and a penumbra of zero closes
+	// it entirely.
+	//
+	// At zero every raytraced shadow is hard, and the trace stops asking for the
+	// closest occluder because the distance only ever sizes a penumbra.
+	//
+	// This reaches the trace ONLY. Each light keeps its authored size, so turning
+	// the dial back up restores exactly what was authored, and nothing else that
+	// reads the size changes: the sun stays the same disk in the sky, a lamp that
+	// fell back to a shadow map keeps its soft filter, and a lightmap bake is
+	// unaffected.
+	GLOBAL_DEF_BASIC(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/raytraced_shadows/softness_scale", PROPERTY_HINT_RANGE, "0,1,0.05"), 1.0);
+	GLOBAL_DEF("rendering/lights_and_shadows/raytraced_shadows/denoiser/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/denoiser/spatial_passes", PROPERTY_HINT_RANGE, "1,5,1"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/denoiser/temporal_frames", PROPERTY_HINT_RANGE, "1,64,1"), 5);
+	// Minimum spatial reach for a measured penumbra. A directly measured
+	// hard contact bypasses this floor, independently for each light.
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/raytraced_shadows/denoiser/min_filter_pixels", PROPERTY_HINT_RANGE, "1,8,0.1,suffix:px"), 1.0);
+	// How far a reprojected history sample may sit outside what this frame sees
+	// around it, in standard deviations, before it is pulled back in. This is
+	// what stops a moving shadow trailing across a surface. Lower reacts faster
+	// and accumulates less; zero disables it.
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/raytraced_shadows/denoiser/history_clamp_sigma", PROPERTY_HINT_RANGE, "0,8,0.1"), 0.3);
+	// Whether a shadow ray keeps looking for the CLOSEST occluder instead of
+	// stopping at the first one it reaches. Visibility is identical either way,
+	// so this changes no shadow's shape; what it changes is the distance the
+	// penumbra is estimated from, and so how wide the denoiser filters. Turning
+	// it off is the standard shadow-ray optimization and may be worth real time
+	// on some hardware.
+	GLOBAL_DEF("rendering/lights_and_shadows/raytraced_shadows/accurate_occluder_distance", true);
+	// Live, unlike the master switch above: nothing about a vertex buffer's
+	// creation depends on it, only which of two shadowing paths a sun takes, and
+	// both are built every frame. It is read once per frame rather than on
+	// demand, because a sun's cascade count has to be the same answer for the
+	// culler, the shadow atlas layout and the light buffer.
+	GLOBAL_DEF_BASIC("rendering/lights_and_shadows/raytraced_shadows/directional/enabled", false);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/raytraced_shadows/directional/caster_distance_scale", PROPERTY_HINT_RANGE, "0.5,8,0.1,or_greater"), 2.0);
+	GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/directional/scatter_casters", PROPERTY_HINT_ENUM, "Disabled,Near Camera,Full Distance"), 1);
+	GLOBAL_DEF_BASIC(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/raytraced_shadows/directional/scatter_distance", PROPERTY_HINT_RANGE, "0,500,1,or_greater,suffix:m"), 25.0);
+	// What the sun's shadow map is demoted to once the mask drives its opaque
+	// shading. What is left of it answers subsurface transmittance, alpha-blended
+	// surfaces and reflection probes, none of which need cascade density, so it
+	// can be far smaller and far coarser than a map that had to hold up under
+	// direct inspection. Volumetric fog is not on that list: a froxel under a
+	// raytraced sun traces its own ray instead of sampling a cascade.
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/directional/demoted_shadow_mode", PROPERTY_HINT_ENUM, "Keep Authored,Orthogonal,2 Splits"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/directional/demoted_shadow_size", PROPERTY_HINT_RANGE, "0,4096,1,suffix:px"), 1024);
 
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/rendering_device/vsync/frame_queue_size", PROPERTY_HINT_RANGE, "2,3,1"), 2);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/rendering_device/vsync/swapchain_image_count", PROPERTY_HINT_RANGE, "2,4,1"), 3);

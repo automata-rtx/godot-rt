@@ -33,6 +33,7 @@
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/os/os.h"
+#include "servers/rendering/renderer_rd/environment/rt_scene.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -50,7 +51,8 @@ LightStorage::LightStorage() {
 
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 
-	directional_shadow.size = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size");
+	directional_shadow.requested_size = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/size");
+	directional_shadow.size = directional_shadow.requested_size;
 	directional_shadow.use_16_bits = GLOBAL_GET("rendering/lights_and_shadows/directional_shadow/16_bits");
 
 	using_lightmap_array = true; // high end
@@ -323,6 +325,16 @@ void LightStorage::light_set_reverse_cull_face_mode(RID p_light, bool p_enabled)
 	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
 }
 
+void LightStorage::light_set_shadow_map_enabled(RID p_light, bool p_enabled) {
+	Light *light = light_owner.get_or_null(p_light);
+	ERR_FAIL_NULL(light);
+
+	light->shadow_map = p_enabled;
+
+	light->version++;
+	light->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_LIGHT);
+}
+
 void LightStorage::light_set_shadow_caster_mask(RID p_light, uint32_t p_caster_mask) {
 	Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL(light);
@@ -440,7 +452,9 @@ RSE::LightDirectionalShadowMode LightStorage::light_directional_get_shadow_mode(
 	const Light *light = light_owner.get_or_null(p_light);
 	ERR_FAIL_NULL_V(light, RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL);
 
-	return light->directional_shadow_mode;
+	// Not light->directional_shadow_mode: a raytraced sun's map is demoted. The
+	// authored value is left untouched so it round-trips through the editor.
+	return _light_directional_effective_shadow_mode(light);
 }
 
 void LightStorage::light_area_set_size(RID p_light, const Vector2 &p_size) {
@@ -601,6 +615,8 @@ void LightStorage::light_instance_free(RID p_light) {
 		shadow_atlas->shadow_owners.erase(p_light);
 	}
 
+	_rt_slot_release(light_instance);
+
 	if (light_instance->light_type != RSE::LIGHT_DIRECTIONAL) {
 		ForwardIDType forward_id_type = _light_type_to_forward_id_type(light_instance->light_type);
 		ForwardIDStorage::get_singleton()->free_forward_id(forward_id_type, light_instance->forward_id);
@@ -726,7 +742,236 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
 
-void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+bool LightStorage::_light_is_raytraced_shadow_candidate(const Light *p_light) const {
+	if (p_light == nullptr || !p_light->shadow) {
+		return false;
+	}
+	if (p_light->type == RSE::LIGHT_DIRECTIONAL) {
+		// Behind its own setting, and behind the same question the culler asks
+		// before it gathers directional casters. A sun that gave up its shadow map
+		// with nothing in the structure to trace against would come back lit
+		// everywhere, which is worse than a coarse cascade.
+		const RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+		return scene_render != nullptr && scene_render->is_raytraced_directional_available();
+	}
+	// Area lights keep their shadow maps for now.
+	return p_light->type == RSE::LIGHT_OMNI || p_light->type == RSE::LIGHT_SPOT;
+}
+
+RSE::LightDirectionalShadowMode LightStorage::_light_directional_effective_shadow_mode(const Light *p_light) const {
+	// A sun whose opaque shading comes from the raytraced mask has nothing
+	// looking closely at its cascades any more: what is left reading them is
+	// subsurface transmittance, alpha-blended surfaces and reflection probes, and
+	// only when the light was asked for a shadow map at all. Volumetric fog is
+	// not among them: a froxel under a raytraced sun traces its own ray rather
+	// than sampling a cascade. None of what remains needs cascade density, so the
+	// cascade count is cut down to what they do need.
+	//
+	// Keyed on whether the light COULD be raytraced rather than on whether it was
+	// this pass, because the cascade count has to be the same answer for the
+	// culler, the atlas layout and the light buffer. Those three run at different
+	// points and a disagreement puts cascades in the wrong atlas rects.
+	//
+	// Safe only because unused cascade slots are now filled from the last real
+	// one; before that, fewer cascades meant the shaders' final `else` read an
+	// identity matrix.
+	if (p_light->type == RSE::LIGHT_DIRECTIONAL) {
+		const int demoted = RendererRD::RaytracingScene::get_directional_demoted_mode();
+		// The current TLAS is built between culling and upload. Querying
+		// its readiness here would change the split count mid-view.
+		if (demoted != 0 && _light_is_raytraced_shadow_candidate(p_light)) {
+			return demoted == 1 ? RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL : RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS;
+		}
+	}
+	return p_light->directional_shadow_mode;
+}
+
+bool LightStorage::_light_uses_raytraced_shadows(const Light *p_light) const {
+	if (!_light_is_raytraced_shadow_candidate(p_light)) {
+		return false;
+	}
+	// Requires a renderer that samples the mask AND a built acceleration
+	// structure, not just an enabled setting: a raytraced light skips the shadow
+	// atlas entirely, so saying yes when there is nothing to trace against, or
+	// when nothing will sample the mask, would leave it unshadowed rather than
+	// falling back to a shadow map.
+	const RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	if (scene_render == nullptr || !scene_render->is_raytracing_scene_available()) {
+		return false;
+	}
+	const RaytracingScene *rt_scene = RaytracingScene::get_singleton();
+	return rt_scene != nullptr && rt_scene->has_traceable_scene();
+}
+
+void LightStorage::_rt_light_store(uint32_t p_slot, const RTShadows::LightParams &p_light) {
+	// Slots are held across frames, so this pass's buffer can be sparse: the gaps
+	// are zeroed, and the trace skips a light of zero radius.
+	if (p_slot >= rt_lights.size()) {
+		const uint32_t first_gap = rt_lights.size();
+		rt_lights.resize(p_slot + 1);
+		for (uint32_t gap = first_gap; gap <= p_slot; gap++) {
+			rt_lights[gap] = RTShadows::LightParams();
+		}
+	}
+	rt_lights[p_slot] = p_light;
+}
+
+uint32_t LightStorage::_rt_slot_acquire(LightInstance *p_light_instance, uint64_t p_frame) {
+	if (p_light_instance->rt_slot != RT_SLOT_UNASSIGNED) {
+		p_light_instance->rt_slot_frame = p_frame;
+		return p_light_instance->rt_slot;
+	}
+
+	uint32_t slot;
+	if (!rt_free_slots.is_empty()) {
+		slot = rt_free_slots[rt_free_slots.size() - 1];
+		rt_free_slots.resize(rt_free_slots.size() - 1);
+	} else if (rt_slot_owner.size() < RTShadows::MAX_RT_LIGHTS) {
+		slot = rt_slot_owner.size();
+		rt_slot_owner.push_back(nullptr);
+	} else {
+		// Every slot is spoken for, which past the grace period above means more
+		// lights want one than the buffer holds. Take the one whose light has
+		// gone unseen longest: the culler caps a pass at the buffer's size, so a
+		// light in this pass can always be given a slot, and the one it costs
+		// belongs to a light that is not in this pass.
+		uint32_t oldest = RT_SLOT_UNASSIGNED;
+		uint64_t oldest_frame = p_frame;
+		for (uint32_t i = 0; i < rt_slot_owner.size(); i++) {
+			LightInstance *owner = rt_slot_owner[i];
+			if (owner != nullptr && owner->rt_slot_frame < oldest_frame) {
+				oldest_frame = owner->rt_slot_frame;
+				oldest = i;
+			}
+		}
+		if (oldest == RT_SLOT_UNASSIGNED) {
+			return RT_SLOT_UNASSIGNED;
+		}
+		rt_slot_owner[oldest]->rt_slot = RT_SLOT_UNASSIGNED;
+		rt_slot_owner[oldest] = nullptr;
+		slot = oldest;
+	}
+
+	rt_slot_owner[slot] = p_light_instance;
+	p_light_instance->rt_slot = slot;
+	p_light_instance->rt_slot_frame = p_frame;
+	rt_slots_assigned_this_frame++;
+	return slot;
+}
+
+void LightStorage::_rt_slot_release(LightInstance *p_light_instance) {
+	const uint32_t slot = p_light_instance->rt_slot;
+	if (slot == RT_SLOT_UNASSIGNED) {
+		return;
+	}
+
+	p_light_instance->rt_slot = RT_SLOT_UNASSIGNED;
+	if (slot < rt_slot_owner.size() && rt_slot_owner[slot] == p_light_instance) {
+		rt_slot_owner[slot] = nullptr;
+		rt_free_slots.push_back(slot);
+	}
+}
+
+void LightStorage::_rt_slot_sweep(uint64_t p_frame) {
+	if (rt_slot_sweep_frame == p_frame) {
+		return;
+	}
+	rt_slot_sweep_frame = p_frame;
+
+	for (uint32_t i = 0; i < rt_slot_owner.size(); i++) {
+		LightInstance *owner = rt_slot_owner[i];
+		if (owner == nullptr) {
+			continue;
+		}
+		if (p_frame - owner->rt_slot_frame > RT_SLOT_GRACE_FRAMES) {
+			_rt_slot_release(owner);
+		}
+	}
+
+	// Nothing holds a slot any more, so the buffer can start over from zero
+	// rather than staying as long as the high water mark left it.
+	if (rt_free_slots.size() == rt_slot_owner.size()) {
+		rt_slot_owner.clear();
+		rt_free_slots.clear();
+	}
+}
+
+bool LightStorage::light_instance_is_raytraced_shadow_candidate(RID p_light_instance) const {
+	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	if (light_instance == nullptr) {
+		return false;
+	}
+	return _light_is_raytraced_shadow_candidate(light_owner.get_or_null(light_instance->light));
+}
+
+bool LightStorage::light_instance_can_use_raytraced_shadows(RID p_light_instance) const {
+	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	if (light_instance == nullptr) {
+		return false;
+	}
+	return _light_uses_raytraced_shadows(light_owner.get_or_null(light_instance->light));
+}
+
+void LightStorage::light_instance_set_raytraced_shadow(RID p_light_instance, bool p_enabled) {
+	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	if (light_instance == nullptr) {
+		return;
+	}
+	light_instance->raytraced_shadow = p_enabled;
+}
+
+bool LightStorage::light_instance_has_raytraced_shadow(RID p_light_instance) const {
+	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	return light_instance != nullptr && light_instance->raytraced_shadow;
+}
+
+// Run after cascade distances are known. Persistent entries must lose all
+// previous owners even when this light no longer casts a shadow.
+void LightStorage::_setup_directional_shadows(DirectionalLightData &r_data, LightInstance *p_instance, const Light &p_light, const Vector3 &p_camera_origin, bool p_rt_available, uint64_t p_frame) {
+	// Fog, transmission and alpha surfaces can only use a map the culler kept.
+	const bool has_map = !p_instance->raytraced_shadow || p_light.shadow_map;
+	r_data.shadow_map_opacity = has_map ? r_data.shadow_opacity : 0.0f;
+	r_data.rt_slot = RT_SLOT_NONE;
+	r_data.rt_pad = 0.0f;
+
+	// Fade distances are only initialized above the same opacity threshold.
+	if (!(r_data.shadow_opacity > 0.001)) {
+		return;
+	}
+
+	if (!p_rt_available || !p_instance->raytraced_shadow) {
+		return;
+	}
+	const uint32_t slot = _rt_slot_acquire(p_instance, p_frame);
+	if (slot == RT_SLOT_UNASSIGNED) {
+		return;
+	}
+
+	RTShadows::LightParams rt_light = {};
+	rt_light.light_type = RTShadows::LIGHT_TYPE_DIRECTIONAL;
+	// Trace towards the light in world space, with receiver range around the camera.
+	const Vector3 towards_light = p_instance->transform.basis.xform(Vector3(0, 0, 1)).normalized();
+	rt_light.direction[0] = towards_light.x;
+	rt_light.direction[1] = towards_light.y;
+	rt_light.direction[2] = towards_light.z;
+	rt_light.position[0] = p_camera_origin.x;
+	rt_light.position[1] = p_camera_origin.y;
+	rt_light.position[2] = p_camera_origin.z;
+	rt_light.radius = MAX(-r_data.fade_to, 0.001f);
+	rt_light.fade_from = MAX(-r_data.fade_from, 0.0f);
+	rt_light.max_ray_length = rt_light.radius * (1.0f + MAX(0.0f, RaytracingScene::get_directional_caster_scale()));
+	// Keep the authored angle for the sky and cascades. Scale only the ray.
+	rt_light.size = Math::tan(Math::deg_to_rad((float)p_light.param[RSE::LIGHT_PARAM_SIZE])) * RendererRD::RaytracingScene::get_softness_scale();
+	rt_light.energy = MAX(0.0f, (float)p_light.param[RSE::LIGHT_PARAM_ENERGY]);
+	rt_light.bias = MAX(0.0f, (float)p_light.param[RSE::LIGHT_PARAM_SHADOW_BIAS]) * 0.05f;
+	// The default directional normal bias is twice the positional default.
+	rt_light.normal_bias = MAX(0.0f, (float)p_light.param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS]) * 0.0075f;
+	rt_light.mask = r_data.rt_caster_mask;
+	_rt_light_store(slot, rt_light);
+	r_data.rt_slot = float(slot);
+}
+
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, bool p_use_raytraced_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -737,6 +982,17 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 	omni_light_count = 0;
 	spot_light_count = 0;
+
+	rt_lights.clear();
+	// Only the pass that actually traces and samples the mask hands out slots.
+	// A reflection probe render, for instance, has no mask, so its lights keep
+	// reading the shadow atlas.
+	const bool rt_shadows_available = p_use_raytraced_shadows && p_using_shadows;
+	const uint64_t rt_frame = RSG::rasterizer->get_frame_number();
+	if (rt_shadows_available) {
+		_rt_slot_sweep(rt_frame);
+	}
+	rt_slots_assigned_this_frame = 0;
 	area_light_count = 0;
 	p_render_data->contact_shadows.clear();
 
@@ -789,6 +1045,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.specular = light->param[RSE::LIGHT_PARAM_SPECULAR];
 				light_data.volumetric_fog_energy = light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY];
 				light_data.mask = light->cull_mask;
+				// Unconditional, beside its sibling. Writing this inside the
+				// raytraced block below would leave the previous light at this
+				// index owning the field on every frame that block is skipped.
+				light_data.rt_caster_mask = RTShadows::fold_layer_mask(light->shadow_caster_mask);
 
 				float size = light->param[RSE::LIGHT_PARAM_SIZE];
 
@@ -820,10 +1080,16 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					angular_diameter = 0.0;
 				}
 
+				// Unconditional, and deliberately outside the shadow_opacity guard
+				// below that softshadow_angle sits in: the fog reads this on its own
+				// schedule, and a field written only on some frames holds whichever
+				// light last occupied this index on the rest.
+				light_data.rt_softshadow_angle = angular_diameter * RendererRD::RaytracingScene::get_softness_scale();
+
 				light_data.bake_mode = light->bake_mode;
 
 				if (light_data.shadow_opacity > 0.001) {
-					RSE::LightDirectionalShadowMode smode = light->directional_shadow_mode;
+					RSE::LightDirectionalShadowMode smode = _light_directional_effective_shadow_mode(light);
 
 					light_data.soft_shadow_scale = light->param[RSE::LIGHT_PARAM_SHADOW_BLUR];
 					light_data.softshadow_angle = angular_diameter;
@@ -835,30 +1101,44 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					int limit = smode == RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL ? 0 : (smode == RSE::LIGHT_DIRECTIONAL_SHADOW_PARALLEL_2_SPLITS ? 1 : 3);
 					light_data.blend_splits = (smode != RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL) && light->directional_blend_splits;
 					for (int j = 0; j < 4; j++) {
-						Rect2 atlas_rect = light_instance->shadow_transform[j].atlas_rect;
+						// Only cascades up to `limit` were set up this frame; the rest hold
+						// whatever a previous mode left behind, or a default-constructed
+						// ShadowTransform whose projection is the identity and whose far plane
+						// is zero. Every cascade chain in the shaders ends in an `else` that
+						// reads slot 3, so the unused slots are filled from the last real
+						// cascade instead. Surface shading and fog never noticed because the
+						// distance fade bleaches their result at exactly that depth, but
+						// subsurface transmittance has no such fade and was reading a zero far
+						// plane as zero thickness, which is full light through a solid object.
+						// GLES3 already does this for `split` alone.
+						//
+						// For the default four splits `limit` is 3, so `src` is `j` throughout
+						// and nothing changes.
+						const int src = MIN(j, limit);
+						Rect2 atlas_rect = light_instance->shadow_transform[src].atlas_rect;
 						Projection correction;
 						correction.set_depth_correction(false, true, false);
-						Projection matrix = correction * light_instance->shadow_transform[j].camera;
-						float split = j <= limit ? light_instance->shadow_transform[j].split : 0;
+						Projection matrix = correction * light_instance->shadow_transform[src].camera;
+						float split = light_instance->shadow_transform[src].split;
 
 						Projection bias;
 						bias.set_light_bias();
 						Projection rectm;
 						rectm.set_light_atlas_rect(atlas_rect);
 
-						Transform3D modelview = (inverse_transform * light_instance->shadow_transform[j].transform).inverse();
+						Transform3D modelview = (inverse_transform * light_instance->shadow_transform[src].transform).inverse();
 
 						Projection shadow_mtx = rectm * bias * matrix * modelview;
 						light_data.shadow_split_offsets[j] = split;
-						const float bias_scale = light_instance->shadow_transform[j].bias_scale * MAX(light_data.soft_shadow_scale, 1.0f);
+						const float bias_scale = light_instance->shadow_transform[src].bias_scale * MAX(light_data.soft_shadow_scale, 1.0f);
 						light_data.shadow_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_BIAS] / 100.0 * bias_scale;
-						light_data.shadow_normal_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS] * light_instance->shadow_transform[j].shadow_texel_size;
+						light_data.shadow_normal_bias[j] = light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS] * light_instance->shadow_transform[src].shadow_texel_size;
 						light_data.shadow_transmittance_bias[j] = light->param[RSE::LIGHT_PARAM_TRANSMITTANCE_BIAS] / 100.0 * bias_scale;
-						light_data.shadow_z_range[j] = light_instance->shadow_transform[j].farplane;
-						light_data.shadow_range_begin[j] = light_instance->shadow_transform[j].range_begin;
+						light_data.shadow_z_range[j] = light_instance->shadow_transform[src].farplane;
+						light_data.shadow_range_begin[j] = light_instance->shadow_transform[src].range_begin;
 						RendererRD::MaterialStorage::store_camera(shadow_mtx, light_data.shadow_matrices[j]);
 
-						Vector2 uv_scale = light_instance->shadow_transform[j].uv_scale;
+						Vector2 uv_scale = light_instance->shadow_transform[src].uv_scale;
 						uv_scale *= atlas_rect.size; //adapt to atlas size
 						switch (j) {
 							case 0: {
@@ -884,6 +1164,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 					light_data.fade_from = -light_data.shadow_split_offsets[limit] * MIN(fade_start, 0.999); //using 1.0 would break smoothstep
 					light_data.fade_to = -light_data.shadow_split_offsets[limit];
 				}
+
+				_setup_directional_shadows(light_data, light_instance, *light, p_camera_transform.origin, rt_shadows_available, rt_frame);
 
 				r_directional_light_count++;
 			} break;
@@ -1098,6 +1380,72 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 		light_data.size = size;
 
+		// Raytraced shadows: register this light with the trace. The index it
+		// gets is not a fixed channel of the mask; each pixel keeps whichever
+		// raytraced lights actually reach it and records their indices, so this
+		// is bounded by what fits in the index rather than by the mask's four
+		// channels.
+		light_data.rt_slot = RT_SLOT_NONE;
+		// A lamp whose shadow is fully transparent still reaches here for the same
+		// reason the sun does, and a slot is a scarce resource: there are four per
+		// pixel and lights past the fourth go unshadowed with no map to fall back
+		// on. Read the parameter directly -- light_data.shadow_opacity is not
+		// assigned until well below this block.
+		const bool rt_shadow_visible = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] > 0.001;
+		if (rt_shadows_available && light_instance->raytraced_shadow && rt_shadow_visible) {
+			RTShadows::LightParams rt_light = {};
+
+			// The acceleration structure is in world space, so the ray tracing pass
+			// needs the untransformed light position rather than the view-space one
+			// stored in LightData.
+			const Vector3 world_position = light_transform.origin;
+			rt_light.position[0] = world_position.x;
+			rt_light.position[1] = world_position.y;
+			rt_light.position[2] = world_position.z;
+			rt_light.radius = radius;
+
+			const Vector3 world_direction = light_transform.basis.xform(Vector3(0, 0, -1)).normalized();
+			rt_light.direction[0] = world_direction.x;
+			rt_light.direction[1] = world_direction.y;
+			rt_light.direction[2] = world_direction.z;
+			// Computed here rather than read from light_data, whose cos_spot_angle is
+			// not assigned until further below.
+			rt_light.cos_spot_angle = Math::cos(Math::deg_to_rad(light->param[RSE::LIGHT_PARAM_SPOT_ANGLE]));
+
+			// Scaled on the way into the trace only; light_data.size above keeps the
+			// authored radius, so a light that falls back to a shadow map is
+			// unaffected and turning the dial back up needs no per-light edit.
+			rt_light.size = size * RendererRD::RaytracingScene::get_softness_scale();
+			rt_light.light_type = (type == RSE::LIGHT_SPOT) ? RTShadows::LIGHT_TYPE_SPOT : RTShadows::LIGHT_TYPE_OMNI;
+			// Used to rank lights where more of them reach a pixel than the mask
+			// has channels, so that the ones that are dropped are the ones whose
+			// shadow would be least visible.
+			rt_light.energy = MAX(0.0f, (float)light->param[RSE::LIGHT_PARAM_ENERGY]);
+
+			// The light's own bias properties, scaled down. A shadow map's bias has
+			// to clear a depth texel, which is coarse and grows with distance from
+			// the light; a ray only has to clear the error in a world position
+			// reconstructed from the depth buffer, which is far smaller. Using the
+			// properties raw would push every shadow away from its caster, so the
+			// same slider means a proportionally smaller offset here.
+			rt_light.bias = MAX(0.0f, (float)light->param[RSE::LIGHT_PARAM_SHADOW_BIAS]) * 0.05f;
+			rt_light.normal_bias = MAX(0.0f, (float)light->param[RSE::LIGHT_PARAM_SHADOW_NORMAL_BIAS]) * 0.015f;
+
+			// Which layers this light takes shadow casters from, which is a
+			// separate mask from the one deciding what it lights.
+			//
+			// The acceleration structure's instance mask is eight bits against
+			// Godot's thirty-two; RTShadows::fold_layer_mask states the rule and is
+			// the one place it lives.
+			rt_light.mask = RTShadows::fold_layer_mask(light->shadow_caster_mask);
+
+			const uint32_t slot = _rt_slot_acquire(light_instance, rt_frame);
+			if (slot != RT_SLOT_UNASSIGNED) {
+				_rt_light_store(slot, rt_light);
+				light_data.rt_slot = float(slot);
+			}
+		}
+
 		light_data.inv_spot_attenuation = 1.0f / light->param[RSE::LIGHT_PARAM_SPOT_ATTENUATION];
 		float spot_angle = light->param[RSE::LIGHT_PARAM_SPOT_ANGLE];
 		light_data.cos_spot_angle = Math::cos(Math::deg_to_rad(spot_angle));
@@ -1163,21 +1511,27 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.cos_spot_angle = MIN(Math::floor(Math::log2(MAX(MIN(texture_size.x, texture_size.y), 1.0f))), texture_storage->area_light_atlas_get_mipmaps()) - 1.0f; // max mipmaps
 		}
 
+		// An atlas allocation can outlive the last pass that filled it.
+		// Only read a supplementary map if the culler kept it this view.
+		const bool is_raytraced = light_data.rt_slot < RT_SLOT_NONE;
+
 		const bool needs_shadow =
-				p_using_shadows &&
+				p_using_shadows && (!is_raytraced || light->shadow_map) &&
 				owns_shadow_atlas(p_shadow_atlas) &&
 				shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self) &&
 				light->shadow;
 
 		bool in_shadow_range = true;
-		if (needs_shadow && light->distance_fade) {
+		if ((needs_shadow || is_raytraced) && light->distance_fade) {
 			if (distance > light->distance_fade_shadow + light->distance_fade_length) {
 				// Out of range, don't draw shadows to improve performance.
 				in_shadow_range = false;
 			}
 		}
 
-		if (needs_shadow && in_shadow_range) {
+		const bool has_shadow_map = needs_shadow && in_shadow_range;
+
+		if (has_shadow_map) {
 			// fill in the shadow information
 
 			light_data.shadow_opacity = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade;
@@ -1254,8 +1608,47 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				}
 				light_data.shadow_bias *= MAX(light_data.soft_shadow_scale, 1.0f);
 			}
+
+			// What the effects that sample the shadow map rather than the mask -
+			// volumetric fog, subsurface transmittance - should multiply by.
+			light_data.shadow_map_opacity = light_data.shadow_opacity;
 		} else {
 			light_data.shadow_opacity = 0.0;
+			light_data.shadow_map_opacity = 0.0;
+		}
+
+		if (is_raytraced) {
+			// The mask is there whether or not a shadow map is, and the shader
+			// multiplies the traced visibility by this.
+			light_data.shadow_opacity = in_shadow_range
+					? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade
+					: 0.0;
+
+			if (!has_shadow_map) {
+				// The light projector transforms the vertex into light space with
+				// this matrix, and it is not part of the shadow map: a raytraced
+				// light with no atlas quadrant still has to project its cookie
+				// correctly. The matrices below match the shadow map path exactly,
+				// computed directly rather than read back from a shadow transform
+				// this light never got.
+				if (type == RSE::LIGHT_OMNI) {
+					Transform3D proj = (inverse_transform * light_transform).inverse();
+					RendererRD::MaterialStorage::store_transform(proj, light_data.shadow_matrix);
+				} else if (type == RSE::LIGHT_SPOT) {
+					Transform3D modelview = (inverse_transform * light_transform).inverse();
+					Projection bias;
+					bias.set_light_bias();
+
+					Projection cm;
+					cm.set_perspective(spot_angle * 2.0, 1.0, MIN(0.025, radius), radius);
+
+					Projection correction;
+					correction.set_depth_correction(false, true, false);
+
+					Projection shadow_mtx = bias * (correction * cm) * modelview;
+					RendererRD::MaterialStorage::store_camera(shadow_mtx, light_data.shadow_matrix);
+				}
+			}
 		}
 
 		light_instance->cull_mask = light->cull_mask;
@@ -2788,7 +3181,42 @@ uint32_t LightStorage::get_shadow_atlas_depth_usage_bits() {
 
 /* DIRECTIONAL SHADOW */
 
+void LightStorage::_apply_directional_shadow_size() {
+	int size = directional_shadow.requested_size;
+
+	// Once raytraced directional shadows are available, a sun that gets a mask
+	// slot has nothing looking closely at its cascades any more: what is left
+	// reading them is subsurface transmittance, alpha-blended surfaces and
+	// reflection probes, and only where a map was rendered at all -- for a
+	// raytraced sun that means Light3D::shadow_map_enabled asked for one.
+	// Volumetric fog is not among them: a froxel under a raytraced sun traces its
+	// own ray rather than sampling a cascade. None of what remains needs the size
+	// a directly visible shadow would. The atlas is shared, so this caps it for
+	// every directional light, raytraced or not.
+	const int demoted = RendererRD::RaytracingScene::get_directional_demoted_size();
+	if (demoted > 0) {
+		const RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+		if (scene_render != nullptr && scene_render->is_raytraced_directional_available()) {
+			size = MIN(size, demoted);
+		}
+	}
+
+	size = Math::nearest_power_of_2_templated(size);
+	if (size == directional_shadow.size) {
+		return;
+	}
+
+	directional_shadow.size = size;
+	if (directional_shadow.depth.is_valid()) {
+		RD::get_singleton()->free_rid(directional_shadow.depth);
+		directional_shadow.depth = RID();
+		RendererSceneRenderRD::get_singleton()->base_uniforms_changed();
+	}
+}
+
 void LightStorage::update_directional_shadow_atlas() {
+	_apply_directional_shadow_size();
+
 	if (directional_shadow.depth.is_null() && directional_shadow.size > 0) {
 		RD::TextureFormat tf;
 		tf.format = get_shadow_atlas_depth_format(directional_shadow.use_16_bits);
@@ -2805,10 +3233,13 @@ void LightStorage::update_directional_shadow_atlas() {
 void LightStorage::directional_shadow_atlas_set_size(int p_size, bool p_16_bits) {
 	p_size = Math::nearest_power_of_2_templated(p_size);
 
-	if (directional_shadow.size == p_size && directional_shadow.use_16_bits == p_16_bits) {
+	if (directional_shadow.requested_size == p_size && directional_shadow.use_16_bits == p_16_bits) {
 		return;
 	}
 
+	// Recorded rather than applied: what actually gets allocated is reconciled
+	// against the raytraced demotion in _apply_directional_shadow_size().
+	directional_shadow.requested_size = p_size;
 	directional_shadow.size = p_size;
 	directional_shadow.use_16_bits = p_16_bits;
 
