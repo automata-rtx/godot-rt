@@ -3122,6 +3122,187 @@
 			If [code]true[/code], disables the threaded optimization feature from the NVIDIA drivers, which are known to cause stuttering in most OpenGL applications.
 			[b]Note:[/b] This setting only works on Windows, as threaded optimization is disabled by default on other platforms.
 		</member>
+		<member name="rendering/global_illumination/amd_gi/adaptive_sampling" type="bool" setter="" getter="" default="true">
+			Redistributes existing diffuse probe updates toward screen regions without reusable probe history. The stored probe grid remains spaced every 8 pixels at every quality setting. This changes which probes are traced, without increasing the primary-ray budget set by [member rendering/global_illumination/amd_gi/probe_spacing]. Changes apply at run time and reset history. Disable to compare against the regular update schedule.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/brdf_sampling" type="bool" setter="" getter="" default="true">
+			Uses native albedo, metalness and roughness for AMD's Fresnel-weighted choice between a GGX specular sample and diffuse radiance guiding. Does not increase the primary ray count. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/cache_all_hits" type="bool" setter="" getter="" default="true">
+			Shades and accumulates every registered primary and secondary hit in the world radiance cache. Multiple hits in one cell contribute separately to its radiance and evidence. With multibounce enabled, each registered primary hit can schedule a continuation. Disabling shades one selected hit per cell and releases the additional hit lists/sample records, reducing visibility, continuation and shading work. Does not change the primary diffuse ray budget set by [member rendering/global_illumination/amd_gi/probe_spacing]. Changes apply at run time and reset history. These modes are not measured hardware performance presets.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/cache_bucket_exponent" type="int" setter="" getter="" default="14">
+			Sets the directional radiance-cache bucket count to 2 raised to this power, with 16 tiles per bucket. The default matches AMD's 16,384 buckets and 262,144 tiles. Lower values reduce memory but increase hash collisions and missing cache coverage. Valid values are 8 through 14. Changes apply at run time and recreate history. This controls capacity, not the number of primary rays.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/continuation_probability" type="float" setter="" getter="" default="0.3">
+			Probability that a registered primary hit (or the selected hit per cache cell when cache_all_hits is disabled) traces an additional diffuse continuation when [member rendering/global_illumination/amd_gi/multibounce] is enabled. Contributions are probability compensated. This is additional work beyond primary screen-probe rays. Changes apply at run time and reset this experimental backend's history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/atlas_page" type="int" setter="" getter="" default="0">
+			Page of the cache or retained-probe atlas. Tile order can change as cache entries expire. Out-of-range pages display black.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/exclusion_reports" type="bool" setter="" getter="" default="false">
+			Collects scene-collection and transport rejection counts, plus up to 4096 detailed records per stage. Collection records include object IDs for resolving scene nodes. Counts remain complete when detailed records are truncated. Intended only for debugging; disabled by default.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/exposure" type="float" setter="" getter="" default="0.0">
+			Exposure adjustment in stops for post-tonemap radiance visualizers. Does not alter GI energy, scene exposure, history, or the native material/direct/indirect display modes.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/indirect_cache" type="bool" setter="" getter="" default="false">
+			Displays the multibounce cache in cache visualizers instead of the direct cache. Propagation mode always selects the multibounce cache. Displays black when multibounce is disabled.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/max_age" type="int" setter="" getter="" default="60">
+			Age scale in GI frames for probe/cache visualizers. Cache tiles older than this are hidden. Zero shows only currently touched tiles. Cached-probe age is seed age, which may predate its latest radiance update.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/mip" type="int" setter="" getter="" default="0">
+			Cache atlas mip level from 0 through 3. Adaptive selected-mip views compute their own level. Changes are display-only.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/readback_interval" type="int" setter="" getter="" default="60">
+			Number of rendered GI frames between GPU counter snapshots when statistics are enabled. The first snapshot is immediate. Overlay queries return the cached snapshot without initiating readback.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/sample_scale" type="float" setter="" getter="" default="32.0">
+			Heatmap scale for sample counts and per-bucket failed allocation attempts. Display-only; this does not change ray or cache budgets.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/statistics" type="bool" setter="" getter="" default="false">
+			Enables opt-in GPU cache/probe counters and periodic synchronous readback. Sampling frames may stall and must not be used for performance comparisons. Read the latest detached snapshot with [method RenderingServer.viewport_get_amd_gi_diagnostics]. Disabling releases the full counter buffer.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/debug/view" type="int" setter="" getter="" default="0">
+			Live display-only diagnostic mode. 0 disables diagnostics; 1 indirect-only, 2 reflections, 3 screen probes, 4 probe directions, 5 probe coverage, 6 probe age, 7 cache radiance, 8 cache samples, 9 filtered cache, 10 filter gain, 11 filtered samples, 12 selected mip, 13 tile occupancy, 14 tile age, 15 cache coverage, 16 bucket occupancy, 17 bucket overflow, 18 albedo, 19 alpha, 20 specular F0, 21 direct-only, 22 propagation, 23 unfiltered reflections, 24 shading normals, 25 geometry normals, 26 roughness, 27 previous feedback, 28 cached-probe radiance, 29 cached-probe seed age, 30 cached-probe occupancy, 31 cached-probe LRU activity. Views do not replace GI history or direct-light feedback. Cache views are paged atlases, not overlays on the corresponding world geometry.
+			32 world-cell footprint (green where finer than default), 33 retained diffuse history, 34 diffuse before final denoising, 35 diffuse after denoising, 36 near-field lighting, 37 near-field occlusion. Views 34 and 35 exclude native material response, ambient addition and reflections; 34 still includes cache/probe history. View 32 shows geometric cell size, not cache occupancy. Switching views does not reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/denoiser" type="bool" setter="" getter="" default="true">
+			Enables temporal reprojection, geometry rejection, reference history accumulation, and adaptive spatial filtering for the experimental AMD GI diffuse output. Reflection filtering is selected independently with [member rendering/global_illumination/amd_gi/reflections/denoiser]. Screen-probe reconstruction and filtering remain part of the algorithm. Keep this enabled for representative quality comparisons. Changes apply at run time.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/emissive_sampling" type="bool" setter="" getter="" default="true">
+			Includes native emissive triangles in the GridStream distribution alongside analytic lights and the environment. Evaluates selected area-light samples at world receivers with a visibility ray. Primary emissive hits contribute emission directly to probes. Disabling removes triangle lights from next-event estimation, leaving primary hit emission. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/enabled" type="bool" setter="" getter="" default="false">
+			Enables the experimental AMD GI diffuse pipeline in this fork. Requires Vulkan Forward+, ray-query support provisioned by RT shadows at startup, a [WorldEnvironment], and MSAA disabled. Includes sparse screen probes, directional world radiance caching, multibounce and native screen-lighting feedback, glossy reflections, and temporal/spatial denoising. This is an experimental adaptation of AMD GI, with documented sampling/material limitations and scene-dependent performance. Requires at least 38 storage-buffer bindings per compute stage and pipeline layout, 32 KiB compute shared memory, and 12 storage images per compute stage. Native SDFGI, VoxelGI, SSIL, and lightmaps must be disabled. Unsupported scenes suppress the contribution. Changes apply at run time; GI resources are allocated only while requested.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/importance_sampling" type="bool" setter="" getter="" default="true">
+			Guides diffuse screen-probe rays using reprojected radiance and the surface cosine. The number of primary rays is unchanged; sampling and reconstruction add work, so this is not a measured performance preset. If [code]false[/code], uses stratified angular samples. Cells without reusable history and black distributions fall back to stratified samples. Changes apply at run time and reset cache/history state. GI denoising is controlled separately by [member rendering/global_illumination/amd_gi/denoiser].
+		</member>
+		<member name="rendering/global_illumination/amd_gi/improvements/cache_transitions" type="bool" setter="" getter="" default="false">
+			Experimental smooth admission of fine world-cache lighting near AMD's sample threshold. Blends only an eligible fine cell and its immediate parent. May soften detail or admit noise earlier; adds cache reconstruction arithmetic without extra rays or persistent storage. Changes apply at run time and reset GI history for controlled comparisons. Disable all [code]improvements[/code] switches to select the original AMD algorithms.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/improvements/demand_scheduling" type="bool" setter="" getter="" default="false">
+			Experimental local screen-probe selection favoring missing history, confirmed lighting changes, and overdue probes. Keeps the configured maximum primary-ray budget and within-probe jitter. Adds bounded local selection work; equal ray counts do not guarantee equal GPU time. Lighting-change priority uses [member rendering/global_illumination/amd_gi/improvements/responsive_history] when enabled. Changes apply at run time and reset GI history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/improvements/responsive_history" type="bool" setter="" getter="" default="false">
+			Experimental coordinated response to repeated lighting changes in the world cache, screen probes, and diffuse denoiser. Reduces old evidence locally, then gradually restores stability. Can increase noise if stochastic lighting is mistaken for a real change. Adds packed metadata and cache bandwidth, with no additional rays. At the default cache capacity, metadata uses 22 MiB for direct lighting and another 22 MiB with multibounce. Changes apply at run time, reallocate cache resources, and reset GI history. Disabled by default pending quality and target-GPU validation.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/improvements/retain_history_on_emitter_transitions" type="bool" setter="" getter="" default="true">
+			Experimental. Keeps accumulated indirect lighting when the first emissive mesh appears or the last disappears, provided a powered analytic light is present before and after the transition. A flash can contribute less indirect light or leave a brief afterglow. Sky-only scenes keep the reference reset. Switching this setting at run time resets GI history once.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/light_resampling" type="bool" setter="" getter="" default="false">
+			Enables reuse of up to four compatible previous hit reservoirs from AMD's separate spatial hash. Fresh GridStream resampled importance sampling remains active when this is disabled. Analytic lights, emissive triangles and the environment share the proposal distribution. Disabling releases temporal reservoir records and hash storage. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/material_adaptive_resolution" type="bool" setter="" getter="" default="true">
+			Legacy capture control for the uncached RT GI transport validator. AMD GI evaluates native source materials directly and ignores this setting.
+			Reduces material capture resolution from the material_tile_size maximum to 4 or 2 pixels per triangle side when necessary to fit material_atlas_mb. The compact mode retains one native sample per triangle and preserves geometry, with less texture, cutout and interpolated-normal detail. Reduced resolution remains until the scene consumer is recreated or its material size/budget/adaptation setting changes. Disable for strict fixed-resolution comparisons.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/material_atlas_mb" type="int" setter="" getter="" default="128">
+			Legacy capture control for the uncached RT GI transport validator. AMD GI evaluates native source materials directly and ignores this setting.
+			Maximum size in MiB of the triangle-material texture atlas used by the uncached transport validator. Layers grow on demand; lowering this live limit shrinks the atlas. This excludes native capture targets, expanded geometry, acceleration structures, and lighting histories. A metadata-only preflight first adapts resolution when material_adaptive_resolution is enabled. If the complete scene still cannot fit, it reports a warning before preparing captures instead of tracing an incomplete scene. Disabling the validator releases the atlas.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/material_preparation_budget" type="int" setter="" getter="" default="64">
+			Legacy capture control for the uncached RT GI transport validator. AMD GI evaluates native source materials directly and ignores this setting.
+			Maximum number of new 1024-triangle capture chunks prepared per GI scene update. Completed chunks persist while the remaining scene is prepared. GI starts only when the complete collected scene is ready; it never traces a partial scene. Lower values spread initial material preparation across more frames. This bounds preparation count, not milliseconds, and does not limit updates to already prepared dynamic materials. Changes apply at run time.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/material_tile_size" type="int" setter="" getter="" default="8">
+			Legacy capture control for the uncached RT GI transport validator. AMD GI evaluates native source materials directly and ignores this setting.
+			Maximum size in texels of each captured triangle's material tile. Automatic budget adaptation may select 4 or 2 pixels when material_adaptive_resolution is enabled. Use 8 for more hit-material and interpolated-normal detail or 4 to reduce atlas and native capture-target texel storage by four for the same geometry. Smaller tiles can lose texture/cutout detail and alter interpolated normals; geometry and primary ray counts are unchanged. Changes apply at run time, rebuild material captures, and reset GI history. The atlas still obeys [member rendering/global_illumination/amd_gi/material_atlas_mb]; expanded capture geometry and transport caches are separate allocations.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/max_distance" type="float" setter="" getter="" default="1000000000.0">
+			Maximum GI ray distance in world units. The default matches AMD. Participating scene geometry is collected independently of the camera; smaller explicit values limit transport and are not the reference baseline. Screen-probe reprojection distances are capped at 65504 for storage, while actual hit positions and ray distances remain full range. Changes apply at run time and reset cache/history state.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/minimum_cell_size" type="float" setter="" getter="" default="0.1">
+			Minimum world-space cell size of the experimental AMD GI radiance cache. Distance and angular footprint can require larger cells. Smaller cells retain finer lighting detail but reduce reuse and increase cache pressure. Changes apply at run time and reset cache/history state.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/multibounce" type="bool" setter="" getter="" default="true">
+			Enables probability-compensated diffuse continuation, secondary world-cell population, and separate indirect-radiance histories. Secondary hits receive current direct lighting and previous-frame indirect feedback. This is not a fixed path bounce count. Disabling skips the seven multibounce stages and releases the secondary-hit buffer and indirect caches. Changes apply at run time and reset cache/history state.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/probe_cache" type="bool" setter="" getter="" default="true">
+			Retains displaced screen probes in a bounded least-recently-used cache for reuse when their surfaces become visible again. Disabling releases the cache allocation and skips its update passes. Changing this setting resets AMD GI history. Takes effect on subsequent renders without restarting.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/probe_spacing" type="int" setter="" getter="" default="16">
+			Screen-tile size for selecting updates of 8 by 8 directional probes. The stored probe grid always has 8-pixel spacing; values 8, 16, and 32 reduce the update budget to approximately 1, 1/4, and 1/16 primary GI ray per internal-resolution pixel per frame. Visibility and continuation rays are additional. Edge tiles round up. Changes apply at run time and reallocate viewport probe history; these are not measured hardware performance presets.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/denoiser" type="int" setter="" getter="" default="1">
+			Reflection denoiser: 0 AMD split-ratio X/Y estimator, 1 AMD a-trous estimator (recommended default), or 2 disabled. Independent of the diffuse denoiser. Changes apply at run time and recreate reflection resources and GI history. Split-ratio filtering can trade detail and stability for lower filtering cost; it is not an established fix for reflection artifacts.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/enabled" type="bool" setter="" getter="" default="true">
+			Enables experimental hardware-traced glossy reflections and rough-reflection probe reuse while AMD GI is active. Shares the GI acceleration structure and radiance cache. Disabling skips all reflection dispatches and releases their full-size buffers and textures. Changes apply at run time. Clearcoat and anisotropic lobes are not separately traced.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/filter_passes" type="int" setter="" getter="" default="4">
+			Number of reference a-trous reflection reconstruction passes, from 2 through 8. Includes first and final reconstruction, with intermediate filtering between them. Used only when [member rendering/global_illumination/amd_gi/reflections/denoiser] selects a-trous; independent of diffuse denoising. More iterations suppress noise over larger neighborhoods, with additional compute cost and possible detail loss. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_cleanup_radius_full" type="int" setter="" getter="" default="1">
+			Sample-grid radius for reflection firefly cleanup. Selected when tracing at full resolution. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_cleanup_radius_half" type="int" setter="" getter="" default="2">
+			Sample-grid radius for reflection firefly cleanup. Selected when tracing at half resolution. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_filter" type="bool" setter="" getter="" default="true">
+			Enables the reference rank-based reflection outlier marking and plane-weighted cleanup before reconstruction. The low/high rank thresholds control rejection; their reference defaults do not reject ordinary rank outliers. Requires reflections; independent of diffuse and reflection denoiser selection. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_high_threshold" type="float" setter="" getter="" default="1.0">
+			Upper rank threshold for reflection firefly marking. The reference default of 1.0 leaves ordinary high-rank samples unmarked. Lower values reject more bright samples. Requires the reflection firefly filter and denoiser. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_low_threshold" type="float" setter="" getter="" default="0.0">
+			Lower rank threshold for reflection firefly marking. The reference default of 0.0 leaves ordinary low-rank samples unmarked. Higher values reject more dark samples. Requires the reflection firefly filter and denoiser. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_mark_radius_full" type="int" setter="" getter="" default="2">
+			Sample-grid radius for reflection firefly marking. Selected when tracing at full resolution. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/firefly_mark_radius_half" type="int" setter="" getter="" default="3">
+			Sample-grid radius for reflection firefly marking. Selected when tracing at half resolution. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/half_resolution" type="bool" setter="" getter="" default="true">
+			Samples glossy reflections at half the internal width and height, with rotating sample positions and geometry-aware reconstruction. At most one glossy primary ray is traced per 2 by 2 internal pixels, in addition to the diffuse probe budget; rough surfaces reuse probes where possible. Disabling traces at full internal resolution. Changes reset histories and reallocate reflection storage.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/probe_roughness_threshold" type="float" setter="" getter="" default="0.6">
+			Above this roughness, reflections use the screen-probe diffuse irradiance approximation. Between the tracing threshold and this threshold, reflections use stochastic directional probe lookup. Keep this threshold at least as high as [member rendering/global_illumination/amd_gi/reflections/trace_roughness_threshold]. Missing probe coverage does not request a fallback ray. Changes take effect at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/ray_compaction" type="bool" setter="" getter="" default="true">
+			Compacts glossy samples that require tracing into a GPU queue and dispatches them indirectly, after sky rejection and rough-probe reuse. Does not change the estimator or ray count. Disable to compare scheduling costs. Changes apply at run time.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/split_radius_full" type="int" setter="" getter="" default="11">
+			Full-resolution pixel radius of the split-ratio reflection filter. Used only with split-ratio denoising. Selected when tracing at full resolution. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/split_radius_half" type="int" setter="" getter="" default="11">
+			Full-resolution pixel radius of the split-ratio reflection filter. Used only with split-ratio denoising. Selected when tracing at half resolution. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/reflections/trace_roughness_threshold" type="float" setter="" getter="" default="0.2">
+			At or below this roughness, trace a dedicated glossy ray. Between this threshold and [member rendering/global_illumination/amd_gi/reflections/probe_roughness_threshold], use a stochastic GGX lookup in compatible screen probes. Missing probe coverage does not request a fallback ray. Raising this threshold can stabilize moderately rough surfaces at additional tracing cost. Changes apply at run time and reset history.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/screen_feedback" type="bool" setter="" getter="" default="false">
+			Enables optional diffuse-hit reuse of previous opaque lighting when multibounce is disabled and native indirect-light multipliers are compatible. Independent near-field screen-space GI and reflection-hit feedback remain active with this setting off. Disabling this option does not release their shared feedback target or disable all screen-lighting reuse. Changes apply at run time.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/sky_sampling" type="int" setter="" getter="" default="1">
+			Environment-light sampling at cached world hits: 0 uniform hemisphere, 1 cosine hemisphere (recommended default), or 2 luminance importance using the sky cubemap hierarchy. Independent of diffuse probe direction guiding. Changes apply at run time and reset GI history. Importance sampling adds hierarchy texture reads but can better find a small bright sun disk.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/tuning/cache_history_updates" type="int" setter="" getter="" default="16">
+			Live AMD GI cache accumulation limit, rounded and clamped to 12–16. Lower values respond faster to changing lights but can increase noise and admit fine cache detail with fewer samples. The same limit controls cache mip selection. Preserves history; no restart or resource reallocation. Nonfinite input uses 16. This is an experimental tuning control; 16 preserves the reference default.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/tuning/denoiser_history_scale" type="float" setter="" getter="" default="1.0">
+			Live multiplier for the diffuse denoiser's adaptive history allowance, clamped to 0.75–1.0. Lower values reduce lag but can expose noise. Preserves history and the reference change detector, spatial filter, and minimum one-sample allowance. Does not tune reflections. Nonfinite input uses 1.0; 1.0 preserves the reference default.
+		</member>
+		<member name="rendering/global_illumination/amd_gi/tuning/distant_cell_scale" type="float" setter="" getter="" default="1.0">
+			Live multiplier for AMD's 32-pixel angular world-cache footprint, clamped to 0.75–1.0. Lower values can preserve finer distant lighting, with greater cache pressure and less sample sharing. Cell sizes remain quantized, so changes are not visually continuous. The minimum cell size and allocated cache capacity are unchanged. Changing the effective value resets viewport GI histories without reallocating buffers. Nonfinite input uses 1.0; 1.0 preserves the reference default.
+		</member>
+		<member name="rendering/global_illumination/rt_validation/bounces" type="int" setter="" getter="" default="2">
+			Number of secondary diffuse surface encounters in the uncached RT GI validation integrator, clamped to [code]1[/code] through [code]8[/code]. More encounters recover additional indirect light and increase tracing cost. This is a live diagnostic control, not the AMD GI-1.x multibounce cache setting.
+		</member>
+		<member name="rendering/global_illumination/rt_validation/enabled" type="bool" setter="" getter="" default="false">
+			Enables an experimental, uncached diffuse raytracing integrator for validating the in-progress GI integration. Requires Vulkan Forward+, a single view, MSAA disabled, a [WorldEnvironment], and [member rendering/lights_and_shadows/raytraced_shadows/enabled] enabled at startup. It shares geometry with RT shadows and contributes indirect diffuse before tone mapping and upscaling.
+			This is not the AMD GI-1.x backend or a shipping quality preset. It has no screen probes, radiance cache, denoising, sky sampling, or glossy reflections. It currently supports static mesh instances and bounded scenes; unsupported materials or scene capacity overflow suppress the validation contribution with a warning. Disable SDFGI, SSIL, VoxelGI, and lightmaps for this comparison. Native GI settings are never overwritten.
+			Changing this setting with [method ProjectSettings.set_setting] takes effect on subsequent renders. When disabled, no validation capture or tracing is scheduled. Disabling releases the validation scene resources and each rendered viewport's output; shared shadow geometry remains available to shadows.
+		</member>
+		<member name="rendering/global_illumination/rt_validation/max_distance" type="float" setter="" getter="" default="50.0">
+			Maximum segment length for validation rays, in world units. Also defines the half-extent of the camera-centered box used to gather GI geometry and lights. Tracing is clipped to this volume; geometry and environment radiance beyond it do not contribute. This live setting is clamped to at least [code]1.0[/code].
+		</member>
+		<member name="rendering/global_illumination/rt_validation/samples_per_pixel" type="int" setter="" getter="" default="1">
+			Independent diffuse paths per internal-resolution pixel in each validation frame, clamped to [code]1[/code] through [code]4096[/code]. Higher values reduce Monte Carlo noise and increase cost. There is no temporal accumulation; samples are deterministic for a fixed scene and resolution. This live control is intended for still-image validation, not performance presets.
+		</member>
 		<member name="rendering/global_illumination/gi/use_half_resolution" type="bool" setter="" getter="" default="false" keywords="size">
 			If [code]true[/code], renders [VoxelGI] and SDFGI ([member Environment.sdfgi_enabled]) buffers at halved resolution (e.g. 960×540 when the viewport size is 1920×1080). This improves performance significantly when VoxelGI or SDFGI is enabled, at the cost of artifacts that may be visible on polygon edges. The loss in quality becomes less noticeable as the viewport resolution increases. [LightmapGI] rendering is not affected by this setting.
 			[b]Note:[/b] This property is only read when the project starts. To set half-resolution GI at run-time, call [method RenderingServer.gi_set_use_half_resolution] instead.

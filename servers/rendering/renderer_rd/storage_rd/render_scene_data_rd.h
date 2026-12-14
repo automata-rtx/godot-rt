@@ -76,6 +76,7 @@ public:
 	float emissive_exposure_normalization = 0.0;
 	bool shadow_pass = false;
 	bool alpha_pass = false;
+	bool material_triangle_mode = false;
 
 	Size2 shadow_atlas_pixel_size;
 	Size2 directional_shadow_pixel_size;
@@ -114,6 +115,7 @@ private:
 		SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS = 1 << 7,
 		SCENE_DATA_FLAGS_IN_SHADOW_PASS = 1 << 8, // Only used by Forward+ renderer.
 		SCENE_DATA_FLAGS_IN_ALPHA_PASS = 1 << 9,
+		SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL = 1 << 10,
 		SCENE_DATA_FLAGS_MAX
 	};
 

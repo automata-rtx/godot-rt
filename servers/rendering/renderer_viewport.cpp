@@ -1252,6 +1252,24 @@ RID RendererViewport::viewport_get_render_target(RID p_viewport) const {
 	return viewport->render_target;
 }
 
+Dictionary RendererViewport::viewport_get_amd_gi_preparation_status(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	if (viewport->render_buffers.is_null()) {
+		return Dictionary();
+	}
+	return RSG::scene->get_amd_gi_preparation_status(viewport->render_buffers);
+}
+
+Dictionary RendererViewport::viewport_get_amd_gi_diagnostics(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Dictionary());
+	if (viewport->render_buffers.is_null()) {
+		return Dictionary();
+	}
+	return RSG::scene->debug_get_amd_gi_diagnostics(viewport->render_buffers);
+}
+
 RID RendererViewport::viewport_get_texture(RID p_viewport) const {
 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, RID());

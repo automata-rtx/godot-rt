@@ -1246,10 +1246,12 @@ private:
 
 	bool pipeline_cache_enabled = false;
 	size_t pipeline_cache_size = 0;
+	bool pipeline_cache_checkpoint_requested = false;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 
 	Vector<uint8_t> _load_pipeline_cache();
+	void _update_pipeline_cache_locked(bool p_closing);
 	static void _save_pipeline_cache(void *p_data);
 
 	struct ComputePipeline {
@@ -1307,6 +1309,7 @@ public:
 	bool raytracing_pipeline_is_valid(RID p_pipeline);
 
 	void update_pipeline_cache(bool p_closing = false);
+	void request_pipeline_cache_checkpoint();
 
 	_FORCE_INLINE_ bool is_pipeline_cache_enabled() const { return pipeline_cache_enabled; }
 

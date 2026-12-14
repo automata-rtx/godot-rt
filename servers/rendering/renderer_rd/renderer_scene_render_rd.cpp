@@ -32,6 +32,8 @@
 
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
+#include "servers/rendering/renderer_rd/environment/amd_gi.h"
+#include "servers/rendering/renderer_rd/environment/rt_material_capture.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/decal_data_inc.glsl.gen.h"
@@ -1562,6 +1564,22 @@ void RendererSceneRenderRD::set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_d
 	debug_draw = p_debug_draw;
 }
 
+void RendererSceneRenderRD::set_amd_gi_collection_diagnostics(const Ref<RenderSceneBuffers> &p_buffers, const Dictionary &p_diagnostics) {
+	Ref<RenderSceneBuffersRD> rb = p_buffers;
+	if (rb.is_valid()) {
+		rb->set_amd_gi_collection_diagnostics(p_diagnostics);
+	}
+}
+
+Dictionary RendererSceneRenderRD::debug_get_amd_gi_diagnostics(const Ref<RenderSceneBuffers> &p_render_buffers) const {
+	return RendererRD::AMDGI::get_diagnostics(p_render_buffers);
+}
+
+Dictionary RendererSceneRenderRD::get_amd_gi_preparation_status(const Ref<RenderSceneBuffers> &p_render_buffers) const {
+	const Ref<RenderSceneBuffersRD> buffers = p_render_buffers;
+	return buffers.is_valid() ? buffers->get_amd_gi_preparation_status() : Dictionary();
+}
+
 void RendererSceneRenderRD::update() {
 	sky.update_dirty_skys();
 }
@@ -1587,6 +1605,14 @@ float RendererSceneRenderRD::screen_space_roughness_limiter_get_amount() const {
 
 float RendererSceneRenderRD::screen_space_roughness_limiter_get_limit() const {
 	return screen_space_roughness_limiter_limit;
+}
+
+TypedArray<Image> RendererSceneRenderRD::bake_render_triangle_material(RID p_mesh, int p_surface, int p_first_triangle, int p_triangle_count, int p_tile_size, const Transform3D &p_transform, RID p_material_override) {
+	RendererRD::RaytracingMaterialCapture capture;
+	if (capture.capture(p_mesh, p_surface, p_first_triangle, p_triangle_count, p_tile_size, p_transform, p_material_override) != OK) {
+		return TypedArray<Image>();
+	}
+	return capture.readback();
 }
 
 TypedArray<Image> RendererSceneRenderRD::bake_render_uv2(RID p_base, const TypedArray<RID> &p_material_overrides, const Size2i &p_image_size) {

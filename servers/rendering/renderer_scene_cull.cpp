@@ -485,6 +485,13 @@ void RendererSceneCull::scenario_initialize(RID p_rid) {
 	RendererSceneOcclusionCull::get_singleton()->add_scenario(p_rid);
 }
 
+void RendererSceneCull::scenario_set_amd_gi_preparation(RID p_scenario, const Vector<RID> &p_materials, bool p_hold) {
+	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
+	ERR_FAIL_NULL(scenario);
+	scenario->amd_gi_preparation_materials = p_materials;
+	scenario->amd_gi_preparation_hold = p_hold;
+}
+
 void RendererSceneCull::scenario_set_environment(RID p_scenario, RID p_environment) {
 	Scenario *scenario = scenario_owner.get_or_null(p_scenario);
 	ERR_FAIL_NULL(scenario);
@@ -4574,6 +4581,10 @@ bool RendererSceneCull::free(RID p_rid) {
 	}
 
 	return true;
+}
+
+TypedArray<Image> RendererSceneCull::bake_render_triangle_material(RID p_mesh, int p_surface, int p_first_triangle, int p_triangle_count, int p_tile_size, const Transform3D &p_transform, RID p_material_override) {
+	return scene_render->bake_render_triangle_material(p_mesh, p_surface, p_first_triangle, p_triangle_count, p_tile_size, p_transform, p_material_override);
 }
 
 TypedArray<Image> RendererSceneCull::bake_render_uv2(RID p_base, const TypedArray<RID> &p_material_overrides, const Size2i &p_image_size) {

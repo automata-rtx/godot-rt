@@ -13,6 +13,7 @@
 #define SCENE_DATA_FLAGS_USE_PANCAKE_SHADOWS (1 << 7)
 #define SCENE_DATA_FLAGS_IN_SHADOW_PASS (1 << 8)
 #define SCENE_DATA_FLAGS_IN_ALPHA_PASS (1 << 9)
+#define SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL (1 << 10)
 
 struct SceneData {
 	mat4 projection_matrix;

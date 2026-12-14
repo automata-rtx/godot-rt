@@ -416,6 +416,7 @@ public:
 	virtual void sub_surface_scattering_set_scale(float p_scale, float p_depth_scale) = 0;
 
 	virtual TypedArray<Image> bake_render_uv2(RID p_base, const TypedArray<RID> &p_material_overrides, const Size2i &p_image_size) = 0;
+	virtual TypedArray<Image> bake_render_triangle_material(RID p_mesh, int p_surface, int p_first_triangle, int p_triangle_count, int p_tile_size, const Transform3D &p_transform, RID p_material_override);
 
 	virtual PackedByteArray bake_render_area_light_atlas(const TypedArray<RID> &p_area_light_textures, const TypedArray<Rect2> &p_area_light_atlas_texture_rects, const Size2i &p_size, int p_mipmaps) = 0;
 
@@ -429,5 +430,7 @@ public:
 	virtual void material_set_use_debanding(bool p_enable) = 0;
 
 	virtual void update() = 0;
+	virtual Dictionary debug_get_amd_gi_diagnostics(const Ref<RenderSceneBuffers> &p_render_buffers) const { return Dictionary(); }
+	virtual Dictionary get_amd_gi_preparation_status(const Ref<RenderSceneBuffers> &p_render_buffers) const { return Dictionary(); }
 	virtual ~RendererSceneRender() {}
 };

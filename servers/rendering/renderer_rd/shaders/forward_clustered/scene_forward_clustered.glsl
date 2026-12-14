@@ -8,6 +8,29 @@
 #include "../half_inc.glsl"
 #include "scene_forward_clustered_inc.glsl"
 
+#define MATERIAL_INSTANCE_INDEX INSTANCE_INDEX
+
+// A capture page carries source vertex IDs separately from atlas placement.
+// Original UV/UV2/color/custom inputs continue through the normal material shader.
+#ifdef MODE_RENDER_MATERIAL
+layout(set = 4, binding = 0, std430) restrict readonly buffer MaterialCapture {
+	uvec4 layout_info; // tile size, columns, source vertex count, normal/tangent/pose bits
+	vec4 instance_color;
+	vec4 instance_custom;
+	uvec4 instance_info;
+	uint source_vertex_ids[];
+}
+material_capture;
+layout(set = 4, binding = 1, std430) restrict readonly buffer MaterialCapturePose {
+	uint data[];
+}
+material_capture_pose;
+#undef MATERIAL_INSTANCE_INDEX
+#define MATERIAL_INSTANCE_INDEX (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL) ? int(material_capture.instance_info.x) : INSTANCE_INDEX)
+#undef VERTEX_INDEX
+#define VERTEX_INDEX (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL) ? int(material_capture.source_vertex_ids[gl_VertexIndex]) : gl_VertexIndex)
+#endif
+
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
 
@@ -89,6 +112,9 @@ void axis_angle_to_tbn(vec3 axis, float angle, out vec3 tangent, out vec3 binorm
 /* Varyings */
 
 layout(location = 0) out vec3 vertex_interp;
+#ifdef MODE_RENDER_MATERIAL
+layout(location = 9) out flat uint capture_flags_interp;
+#endif
 
 #ifdef NORMAL_USED
 layout(location = 1) out vec3 normal_interp;
@@ -158,6 +184,10 @@ ivec2 multiview_uv(ivec2 uv) {
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && defined(USE_VERTEX_LIGHTING)
 layout(location = 12) out vec4 diffuse_light_interp;
 layout(location = 13) out vec4 specular_light_interp;
+#ifdef GI_FEEDBACK
+layout(location = 15) out vec4 gi_diffuse_light_interp;
+layout(location = 16) out vec4 gi_specular_light_interp;
+#endif
 
 #include "../scene_forward_vertex_lights_inc.glsl"
 
@@ -235,6 +265,14 @@ void vertex_shader(vec3 vertex_input,
 	vec4 instance_custom = vec4(0.0);
 #if defined(COLOR_USED)
 	color_interp = color_attrib;
+#endif
+#ifdef MODE_RENDER_MATERIAL
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL)) {
+		instance_custom = material_capture.instance_custom;
+#ifdef COLOR_USED
+		color_interp *= material_capture.instance_color;
+#endif
+	}
 #endif
 
 	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
@@ -536,15 +574,20 @@ void vertex_shader(vec3 vertex_input,
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && defined(USE_VERTEX_LIGHTING)
 	diffuse_light_interp = vec4(0.0);
 	specular_light_interp = vec4(0.0);
+#ifdef GI_FEEDBACK
+	gi_diffuse_light_interp = vec4(0.0);
+	gi_specular_light_interp = vec4(0.0);
+#endif
 
 #ifdef USE_MULTIVIEW
 	vec3 view = -normalize(vertex_interp - eye_offset);
-	vec2 clip_pos = clamp((combined_projected.xy / combined_projected.w) * 0.5 + 0.5, 0.0, 1.0);
+	vec2 clip_pos = (combined_projected.xy / combined_projected.w) * 0.5 + 0.5;
 #else
 	vec3 view = -normalize(vertex_interp);
-	vec2 clip_pos = clamp((gl_Position.xy / gl_Position.w) * 0.5 + 0.5, 0.0, 1.0);
+	vec2 clip_pos = (gl_Position.xy / gl_Position.w) * 0.5 + 0.5;
 #endif
 
+	clip_pos = clamp(clip_pos, 0.0, 1.0);
 	uvec2 screen_size = uvec2(1.0 / scene_data.screen_pixel_size);
 	uvec2 screen_pixel = clamp(uvec2(clip_pos * vec2(screen_size)), uvec2(0), screen_size - uvec2(1));
 	uvec2 cluster_pos = screen_pixel >> implementation_data.cluster_shift;
@@ -580,8 +623,17 @@ void vertex_shader(vec3 vertex_input,
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
+#ifdef GI_FEEDBACK
+				vec3 gi_before_diffuse = diffuse_light_interp.rgb;
+				vec3 gi_before_specular = specular_light_interp.rgb;
+#endif
 				light_process_omni_vertex(light_index, vertex, view, normal, roughness,
 						diffuse_light_interp.rgb, specular_light_interp.rgb);
+#ifdef GI_FEEDBACK
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.y + light_index];
+				gi_diffuse_light_interp.rgb += (diffuse_light_interp.rgb - gi_before_diffuse) * gi_energy;
+				gi_specular_light_interp.rgb += (specular_light_interp.rgb - gi_before_specular) * gi_energy;
+#endif
 			}
 		}
 	}
@@ -615,8 +667,17 @@ void vertex_shader(vec3 vertex_input,
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
+#ifdef GI_FEEDBACK
+				vec3 gi_before_diffuse = diffuse_light_interp.rgb;
+				vec3 gi_before_specular = specular_light_interp.rgb;
+#endif
 				light_process_spot_vertex(light_index, vertex, view, normal, roughness,
 						diffuse_light_interp.rgb, specular_light_interp.rgb);
+#ifdef GI_FEEDBACK
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.z + light_index];
+				gi_diffuse_light_interp.rgb += (diffuse_light_interp.rgb - gi_before_diffuse) * gi_energy;
+				gi_specular_light_interp.rgb += (specular_light_interp.rgb - gi_before_specular) * gi_energy;
+#endif
 			}
 		}
 	}
@@ -626,6 +687,10 @@ void vertex_shader(vec3 vertex_input,
 		// We process the first directional light separately as it may have shadows.
 		vec3 directional_diffuse = vec3(0.0);
 		vec3 directional_specular = vec3(0.0);
+#ifdef GI_FEEDBACK
+		vec3 gi_directional_diffuse = vec3(0.0);
+		vec3 gi_directional_specular = vec3(0.0);
+#endif
 
 		for (uint i = 0; i < scene_data.directional_light_count; i++) {
 			if (!bool(directional_lights.data[i].mask & instances.data[instance_index].layer_mask)) {
@@ -635,6 +700,10 @@ void vertex_shader(vec3 vertex_input,
 			if (directional_lights.data[i].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 				continue; // Statically baked light and object uses lightmap, skip.
 			}
+#ifdef GI_FEEDBACK
+			vec3 gi_before_diffuse = diffuse_light_interp.rgb;
+			vec3 gi_before_specular = specular_light_interp.rgb;
+#endif
 			if (i == 0) {
 				light_compute_vertex(normal, directional_lights.data[0].direction, view,
 						directional_lights.data[0].color * directional_lights.data[0].energy,
@@ -648,6 +717,16 @@ void vertex_shader(vec3 vertex_input,
 						diffuse_light_interp.rgb,
 						specular_light_interp.rgb);
 			}
+#ifdef GI_FEEDBACK
+			float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.x + i];
+			if (i == 0) {
+				gi_directional_diffuse = directional_diffuse * gi_energy;
+				gi_directional_specular = directional_specular * gi_energy;
+			} else {
+				gi_diffuse_light_interp.rgb += (diffuse_light_interp.rgb - gi_before_diffuse) * gi_energy;
+				gi_specular_light_interp.rgb += (specular_light_interp.rgb - gi_before_specular) * gi_energy;
+			}
+#endif
 		}
 
 		// Calculate the contribution from the shadowed light so we can scale the shadows accordingly.
@@ -670,6 +749,16 @@ void vertex_shader(vec3 vertex_input,
 		}
 
 		specular_light_interp.rgb += directional_specular;
+#ifdef GI_FEEDBACK
+		float gi_diff_avg = dot(gi_diffuse_light_interp.rgb, vec3(0.33333));
+		float gi_diff_dir_avg = dot(gi_directional_diffuse, vec3(0.33333));
+		gi_diffuse_light_interp.a = gi_diff_avg > 0.0 ? gi_diff_dir_avg / (gi_diff_avg + gi_diff_dir_avg) : 1.0;
+		gi_diffuse_light_interp.rgb += gi_directional_diffuse;
+		float gi_spec_avg = dot(gi_specular_light_interp.rgb, vec3(0.33333));
+		float gi_spec_dir_avg = dot(gi_directional_specular, vec3(0.33333));
+		gi_specular_light_interp.a = gi_spec_avg > 0.0 ? gi_spec_dir_avg / (gi_spec_avg + gi_spec_dir_avg) : 1.0;
+		gi_specular_light_interp.rgb += gi_directional_specular;
+#endif
 	}
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && defined(USE_VERTEX_LIGHTING)
@@ -682,6 +771,7 @@ void vertex_shader(vec3 vertex_input,
 	}
 #endif
 #ifdef MODE_RENDER_MATERIAL
+	capture_flags_interp = bool(scene_data.flags & SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL) ? material_capture.layout_info.w : 0u;
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_UV2_MATERIAL)) {
 		vec2 uv_dest_attrib;
 		if (uv_scale != vec4(0.0)) {
@@ -691,6 +781,16 @@ void vertex_shader(vec3 vertex_input,
 		}
 
 		vec2 uv_offset = unpackHalf2x16(draw_call.uv_offset);
+		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL)) {
+			uint triangle = uint(gl_VertexIndex) / 3u;
+			uint corner = uint(gl_VertexIndex) % 3u;
+			uint side = material_capture.layout_info.x;
+			uint columns = material_capture.layout_info.y;
+			vec2 origin = vec2(triangle % columns, triangle / columns) * float(side) + vec2(side == 2u ? 0.0 : 1.0);
+			vec2 corner_uv = vec2(corner == 1u ? 1.0 : 0.0, corner == 2u ? 1.0 : 0.0);
+			uv_dest_attrib = (origin + corner_uv * float(side == 2u ? 2u : side - 2u)) * scene_data.screen_pixel_size;
+			uv_offset = vec2(0.0);
+		}
 		gl_Position.xy = (uv_dest_attrib + uv_offset) * 2.0 - 1.0;
 		gl_Position.z = 0.00001;
 		gl_Position.w = 1.0;
@@ -841,6 +941,35 @@ void main() {
 #endif
 			vertex);
 
+#ifdef MODE_RENDER_MATERIAL
+	// Reuse the native skinning/blend-shape output, including its current normal
+	// frame. UVs, vertex colors and custom attributes still come from the source.
+	if (bool(scene_data_block.data.flags & SCENE_DATA_FLAGS_USE_TRIANGLE_MATERIAL) && (material_capture.layout_info.w & 4u) != 0u) {
+		uint source_id = material_capture.source_vertex_ids[gl_VertexIndex];
+		uint offset = source_id * 3u;
+		vertex = uintBitsToFloat(uvec3(material_capture_pose.data[offset], material_capture_pose.data[offset + 1u], material_capture_pose.data[offset + 2u]));
+#if defined(NORMAL_USED) || defined(TANGENT_USED)
+		uint flags = material_capture.layout_info.w;
+		uint stride = ((flags & 1u) != 0u ? 1u : 0u) + ((flags & 2u) != 0u ? 1u : 0u);
+		offset = material_capture.layout_info.z * 3u + source_id * stride;
+		vec3 pose_normal = vec3(0.0, 0.0, 1.0);
+		if ((flags & 1u) != 0u) {
+			pose_normal = oct_to_vec3(unpackUnorm2x16(material_capture_pose.data[offset++]) * 2.0 - 1.0);
+		}
+#ifdef NORMAL_USED
+		normal = pose_normal;
+#endif
+#ifdef TANGENT_USED
+		if ((flags & 2u) != 0u) {
+			vec2 signed_oct = unpackUnorm2x16(material_capture_pose.data[offset]) * 2.0 - 1.0;
+			tangent = oct_to_vec3(vec2(signed_oct.x, abs(signed_oct.y) * 2.0 - 1.0));
+			binormal = normalize(cross(pose_normal, tangent)) * sign(signed_oct.y);
+		}
+#endif
+#endif
+	}
+#endif
+
 	// Current vertex.
 	global_time = scene_data_block.data.time;
 	vertex_shader(vertex,
@@ -900,6 +1029,9 @@ layout(early_fragment_tests) in;
 #endif // TEXTURE_STREAMING
 
 layout(location = 0) in vec3 vertex_interp;
+#ifdef MODE_RENDER_MATERIAL
+layout(location = 9) in flat uint capture_flags_interp;
+#endif
 
 #ifdef NORMAL_USED
 layout(location = 1) in vec3 normal_interp;
@@ -967,6 +1099,10 @@ ivec2 multiview_uv(ivec2 uv) {
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED) && defined(USE_VERTEX_LIGHTING)
 layout(location = 12) in vec4 diffuse_light_interp;
 layout(location = 13) in vec4 specular_light_interp;
+#ifdef GI_FEEDBACK
+layout(location = 15) in vec4 gi_diffuse_light_interp;
+layout(location = 16) in vec4 gi_specular_light_interp;
+#endif
 #endif
 
 #if defined(POINT_SIZE_USED) && defined(POINT_COORD_USED)
@@ -1034,7 +1170,20 @@ layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface sc
 layout(location = 0) out vec4 frag_color;
 #endif // MODE_SEPARATE_SPECULAR
 
+#ifdef GI_FEEDBACK
+layout(location = 3) out vec4 gi_feedback;
+#endif
+
 #endif // RENDER DEPTH
+
+#ifdef GI_PREVIOUS_POSITION
+layout(location = 3) out vec4 gi_previous_position;
+layout(location = 4) out vec4 gi_geometry_normal;
+layout(location = 5) out vec4 gi_primary_material;
+layout(location = 6) out vec4 gi_shading_normal;
+layout(location = 7) out float gi_roughness;
+vec3 gi_geometry_normal_view;
+#endif
 
 #ifdef MOTION_VECTORS
 layout(location = 2) out vec2 motion_vector;
@@ -2268,14 +2417,15 @@ void fragment_shader(in SceneData scene_data) {
 #endif // SPECULAR_OCCLUSION_DISABLED
 		ambient_light *= albedo.rgb;
 
+		// The SSIL input also carries incoming diffuse lighting from the active GI provider.
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL)) {
 #ifdef USE_MULTIVIEW
-			vec4 ssil = textureLod(sampler2DArray(ssil_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
+			vec4 indirect_diffuse = textureLod(sampler2DArray(indirect_diffuse_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0);
 #else
-			vec4 ssil = textureLod(sampler2D(ssil_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
+			vec4 indirect_diffuse = textureLod(sampler2D(indirect_diffuse_buffer, SAMPLER_LINEAR_CLAMP), screen_uv, 0.0);
 #endif // USE_MULTIVIEW
-			ambient_light *= 1.0 - ssil.a;
-			ambient_light += ssil.rgb * albedo.rgb;
+			ambient_light *= 1.0 - indirect_diffuse.a;
+			ambient_light += indirect_diffuse.rgb * albedo.rgb;
 		}
 
 		//process ssr
@@ -2305,7 +2455,9 @@ void fragment_shader(in SceneData scene_data) {
 			}
 
 			// Apply fade when approaching 0.7 roughness to smoothen the harsh cutoff in the main SSR trace pass.
-			ssr *= smoothstep(0.0, 1.0, 1.0 - clamp((roughness - 0.6) / (0.7 - 0.6), 0.0, 1.0));
+			if (!bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS)) {
+				ssr *= smoothstep(0.0, 1.0, 1.0 - clamp((roughness - 0.6) / (0.7 - 0.6), 0.0, 1.0));
+			}
 
 			// Alpha is premultiplied.
 			indirect_specular_light = indirect_specular_light * (1.0 - ssr.a) + ssr.rgb;
@@ -2367,6 +2519,15 @@ void fragment_shader(in SceneData scene_data) {
 
 // LIGHTING
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+
+#ifdef GI_FEEDBACK
+	vec3 gi_diffuse_light = diffuse_light;
+	vec3 gi_specular_light = direct_specular_light;
+#ifdef USE_VERTEX_LIGHTING
+	gi_diffuse_light += gi_diffuse_light_interp.rgb;
+	gi_specular_light += gi_specular_light_interp.rgb * f0;
+#endif
+#endif
 
 #ifdef USE_VERTEX_LIGHTING
 	diffuse_light += diffuse_light_interp.rgb;
@@ -2712,6 +2873,10 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef USE_VERTEX_LIGHTING
 					diffuse_light *= mix(1.0, shadow, diffuse_light_interp.a);
 					direct_specular_light *= mix(1.0, shadow, specular_light_interp.a);
+#ifdef GI_FEEDBACK
+					gi_diffuse_light *= mix(1.0, shadow, gi_diffuse_light_interp.a);
+					gi_specular_light *= mix(1.0, shadow, gi_specular_light_interp.a);
+#endif
 #endif
 				} // shadows
 
@@ -2728,6 +2893,10 @@ void fragment_shader(in SceneData scene_data) {
 #ifdef USE_VERTEX_LIGHTING
 			diffuse_light *= mix(1.0, shadowmask, diffuse_light_interp.a);
 			direct_specular_light *= mix(1.0, shadowmask, specular_light_interp.a);
+#ifdef GI_FEEDBACK
+			gi_diffuse_light *= mix(1.0, shadowmask, gi_diffuse_light_interp.a);
+			gi_specular_light *= mix(1.0, shadowmask, gi_specular_light_interp.a);
+#endif
 #endif
 
 			shadow0 |= uint(clamp(shadowmask * 255.0, 0.0, 255.0));
@@ -2837,6 +3006,10 @@ void fragment_shader(in SceneData scene_data) {
 
 			float size_A = sc_use_directional_soft_shadows() ? directional_lights.data[i].size : 0.0;
 
+#ifdef GI_FEEDBACK
+			vec3 gi_before_diffuse = diffuse_light;
+			vec3 gi_before_specular = direct_specular_light;
+#endif
 			light_compute(normal, directional_lights.data[i].direction, normalize(view), size_A,
 #ifndef DEBUG_DRAW_PSSM_SPLITS
 					directional_lights.data[i].color * directional_lights.data[i].energy,
@@ -2865,6 +3038,11 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 					diffuse_light,
 					direct_specular_light);
+#ifdef GI_FEEDBACK
+			float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.x + i];
+			gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
+			gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
+#endif
 		}
 #endif // USE_VERTEX_LIGHTING
 	}
@@ -2907,6 +3085,10 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
+#ifdef GI_FEEDBACK
+				vec3 gi_before_diffuse = diffuse_light;
+				vec3 gi_before_specular = direct_specular_light;
+#endif
 				light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
@@ -2927,6 +3109,11 @@ void fragment_shader(in SceneData scene_data) {
 						binormal, tangent, anisotropy,
 #endif
 						diffuse_light, direct_specular_light);
+#ifdef GI_FEEDBACK
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.w + light_index];
+				gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
+				gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
+#endif
 			}
 		}
 	}
@@ -2968,6 +3155,10 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
+#ifdef GI_FEEDBACK
+				vec3 gi_before_diffuse = diffuse_light;
+				vec3 gi_before_specular = direct_specular_light;
+#endif
 				light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
@@ -2988,6 +3179,11 @@ void fragment_shader(in SceneData scene_data) {
 						binormal, tangent, anisotropy,
 #endif
 						diffuse_light, direct_specular_light);
+#ifdef GI_FEEDBACK
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.y + light_index];
+				gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
+				gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
+#endif
 			}
 		}
 	}
@@ -3029,6 +3225,10 @@ void fragment_shader(in SceneData scene_data) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
+#ifdef GI_FEEDBACK
+				vec3 gi_before_diffuse = diffuse_light;
+				vec3 gi_before_specular = direct_specular_light;
+#endif
 				light_process_area(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 						backlight,
@@ -3049,6 +3249,11 @@ void fragment_shader(in SceneData scene_data) {
 						binormal, tangent, anisotropy,
 #endif
 						diffuse_light, direct_specular_light);
+#ifdef GI_FEEDBACK
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.z + light_index];
+				gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
+				gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
+#endif
 			}
 		}
 	}
@@ -3178,7 +3383,7 @@ void fragment_shader(in SceneData scene_data) {
 	albedo_output_buffer.rgb = albedo;
 	albedo_output_buffer.a = alpha;
 
-	normal_output_buffer.rgb = encode24(normal) * 0.5 + 0.5;
+	normal_output_buffer.rgb = encode24((capture_flags_interp & 8u) != 0u ? geo_normal : normal) * 0.5 + 0.5;
 	normal_output_buffer.a = 0.0;
 	depth_output_buffer.r = -vertex.z;
 
@@ -3238,6 +3443,44 @@ void fragment_shader(in SceneData scene_data) {
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
 #endif //!FOG_DISABLED
 
+#ifdef GI_FEEDBACK
+#ifdef MODE_UNSHADED
+	gi_feedback = vec4(albedo, 1.0);
+#else
+	// Store native outgoing HDR lighting before fog, tone mapping and upscaling.
+	// Alpha validates coverage; the GI reader removes the previous exposure.
+	// Keep native direct lighting unchanged. Transport sees the same lights
+	// weighted by their authored indirect energy, including SSGI/reflections.
+	gi_feedback = vec4(emission + ambient_light + gi_diffuse_light * albedo * ao * (1.0 - metallic) + gi_specular_light * ao + indirect_specular_light, 1.0);
+#endif
+#endif
+
+	// Display-only GI isolation. Capture complete native outgoing lighting above
+	// first, so direct light continues to feed GI/SSGI/reflection histories.
+	uint amd_debug_view = (implementation_data.ss_effects_flags >> 8u) & 255u;
+	if (amd_debug_view == 1u || (amd_debug_view >= 18u && amd_debug_view <= 21u)) {
+#ifndef MODE_UNSHADED
+		if (amd_debug_view == 1u) {
+			emission = vec3(0);
+			diffuse_light = vec3(0);
+			direct_specular_light = vec3(0);
+		} else if (amd_debug_view == 21u) {
+			emission = vec3(0);
+			ambient_light = vec3(0);
+			indirect_specular_light = vec3(0);
+		} else {
+			emission = amd_debug_view == 18u ? albedo : (amd_debug_view == 19u ? vec3(alpha) : f0);
+			ambient_light = vec3(0);
+			diffuse_light = vec3(0);
+			direct_specular_light = vec3(0);
+			indirect_specular_light = vec3(0);
+		}
+#else
+		albedo = amd_debug_view == 18u ? albedo : (amd_debug_view == 19u ? vec3(alpha) : vec3(0));
+#endif
+		fog = vec4(0, 0, 0, 1);
+	}
+
 #ifdef MODE_SEPARATE_SPECULAR
 
 #ifdef MODE_UNSHADED
@@ -3288,10 +3531,33 @@ void fragment_shader(in SceneData scene_data) {
 	vec2 prev_position_uv = prev_position_clip * vec2(0.5, 0.5);
 
 	motion_vector = prev_position_uv - position_uv;
+#ifdef GI_PREVIOUS_POSITION
+#undef inv_projection_matrix
+	// Preserve the actual previous surface position, including native skinning,
+	// blend shapes and instance motion. This is produced before GI tracing.
+	vec4 previous_view = scene_data_block.prev_data.inv_projection_matrix * prev_screen_position;
+	// Use the same RGB10 normal on both sides of the prepass. Store the
+	// current surface plane alongside the previous position for primary RT rays.
+	vec3 encoded_normal = roundEven((normalize(mat3(inv_view_matrix) * gi_geometry_normal_view) * 0.5 + 0.5) * 1023.0) / 1023.0;
+	gi_geometry_normal = vec4(encoded_normal, 1.0);
+	vec3 plane_normal = normalize(encoded_normal * 2.0 - 1.0);
+	float plane_distance = dot(mat3(inv_view_matrix) * vertex_interp, plane_normal);
+	gi_shading_normal = vec4(normalize(mat3(inv_view_matrix) * normal) * 0.5 + 0.5, 1.0);
+	gi_roughness = roughness;
+	gi_primary_material = vec4(albedo, metallic);
+	gi_previous_position = vec4((previous_view / previous_view.w) * scene_data_block.prev_data.inv_view_matrix, plane_distance);
+#endif
 #endif
 }
 
 void main() {
+#ifdef GI_PREVIOUS_POSITION
+	// Match Capsaicin's face normal from the actual rasterized surface, before
+	// fragment code can change LIGHT_VERTEX or any discard causes divergence.
+	// GI views use the Y-flipped projection and a positive-height viewport:
+	// framebuffer Y runs opposite view Y, hence cross(dY, dX).
+	gi_geometry_normal_view = normalize(cross(dFdyFine(vertex_interp), dFdxFine(vertex_interp)));
+#endif
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;
 	if (uc_cull_mode() == POLYGON_CULL_BACK && !front_facing) {

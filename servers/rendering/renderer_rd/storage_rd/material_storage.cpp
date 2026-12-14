@@ -1022,6 +1022,11 @@ void MaterialStorage::MaterialData::update_textures(const HashMap<StringName, Va
 						render_target_cache.push_back(tex->render_target);
 					}
 				}
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+				if (p_3d_material && tex && tex->streaming_state.is_valid() && rd_texture.is_valid()) {
+					streamed_textures.push_back({ uint32_t(k), textures[j], srgb });
+				}
+#endif
 				if (rd_texture.is_null()) {
 					if (rd_default.is_null()) {
 						rd_default = get_default_texture_id(p_texture_uniforms[i].type, p_texture_uniforms[i].hint);
@@ -1213,6 +1218,9 @@ bool MaterialStorage::MaterialData::update_parameters_uniform_set(const HashMap<
 
 	if ((uint32_t)texture_cache.size() != tex_uniform_count || p_textures_dirty) {
 		texture_cache.resize(tex_uniform_count);
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+		streamed_textures.clear();
+#endif
 		render_target_cache.clear();
 		p_textures_dirty = true;
 

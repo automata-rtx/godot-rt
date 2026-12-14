@@ -1872,6 +1872,66 @@ ProjectSettings::ProjectSettings() {
 
 #ifdef RD_ENABLED
 	// All ray-query clients need legal mesh buffers from their first upload.
+	GLOBAL_DEF_BASIC("rendering/global_illumination/amd_gi/enabled", false);
+	GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/probe_spacing", PROPERTY_HINT_ENUM, "1 ray/pixel:8,1/4 ray/pixel:16,1/16 ray/pixel:32"), 16);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/material_atlas_mb", PROPERTY_HINT_RANGE, "8,512,8,suffix:MiB"), 128);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/material_tile_size", PROPERTY_HINT_ENUM, "4:4,8:8"), 8);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/material_adaptive_resolution", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/material_preparation_budget", PROPERTY_HINT_RANGE, "1,4096,1"), 64);
+	GLOBAL_DEF_BASIC("rendering/global_illumination/amd_gi/multibounce", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/screen_feedback", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/cache_all_hits", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/cache_bucket_exponent", PROPERTY_HINT_RANGE, "8,14,1"), 14);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/denoiser", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/importance_sampling", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/sky_sampling", PROPERTY_HINT_ENUM, "Uniform Hemisphere,Cosine Hemisphere,Luminance Importance"), 1);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/adaptive_sampling", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/probe_cache", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/light_resampling", false);
+	GLOBAL_DEF_BASIC("rendering/global_illumination/amd_gi/reflections/enabled", true);
+	GLOBAL_DEF_BASIC("rendering/global_illumination/amd_gi/reflections/half_resolution", true);
+	GLOBAL_DEF_BASIC(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/reflections/trace_roughness_threshold", PROPERTY_HINT_RANGE, "0,1,0.05"), 0.2);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/reflections/firefly_low_threshold", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/reflections/firefly_high_threshold", PROPERTY_HINT_RANGE, "0,1,0.01"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/reflections/probe_roughness_threshold", PROPERTY_HINT_RANGE, "0.2,1,0.05"), 0.6);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/filter_passes", PROPERTY_HINT_RANGE, "2,8,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/denoiser", PROPERTY_HINT_ENUM, "Split Ratio,A-Trous,Disabled"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/split_radius_full", PROPERTY_HINT_RANGE, "1,32,1"), 11);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/split_radius_half", PROPERTY_HINT_RANGE, "1,32,1"), 11);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/firefly_mark_radius_full", PROPERTY_HINT_RANGE, "0,16,1"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/firefly_mark_radius_half", PROPERTY_HINT_RANGE, "0,16,1"), 3);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/firefly_cleanup_radius_full", PROPERTY_HINT_RANGE, "0,16,1"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/reflections/firefly_cleanup_radius_half", PROPERTY_HINT_RANGE, "0,16,1"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/debug/view", PROPERTY_HINT_ENUM, "Disabled,Indirect Only,Reflections,Screen Probes,Probe Directions,Probe Coverage,Probe Age,Cache Radiance,Cache Samples,Filtered Cache,Filter Gain,Filtered Samples,Selected Mip,Tile Occupancy,Tile Age,Cache Coverage,Bucket Occupancy,Bucket Overflow,Albedo,Alpha,Specular F0,Direct Only,Propagation,Raw Reflections,Shading Normals,Geometry Normals,Roughness,Feedback,Cached Probe Radiance,Cached Probe Seed Age,Cached Probe Occupancy,Cached Probe LRU Activity,World Cell Footprint,Diffuse History,Diffuse Before Denoising,Diffuse After Denoising,Near Field Lighting,Near Field Occlusion"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/debug/mip", PROPERTY_HINT_RANGE, "0,3,1"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/debug/max_age", PROPERTY_HINT_RANGE, "0,1000,1"), 60);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/debug/atlas_page", PROPERTY_HINT_RANGE, "0,65535,1"), 0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/debug/readback_interval", PROPERTY_HINT_RANGE, "1,3600,1"), 60);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/debug/exposure", PROPERTY_HINT_RANGE, "-16,16,0.1"), 0.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/debug/sample_scale", PROPERTY_HINT_RANGE, "1,1000,1"), 32.0);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/debug/statistics", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/debug/indirect_cache", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/debug/exclusion_reports", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/reflections/firefly_filter", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/reflections/ray_compaction", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/emissive_sampling", true);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/brdf_sampling", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/tuning/cache_history_updates", PROPERTY_HINT_RANGE, "12,16,1"), 16);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/tuning/denoiser_history_scale", PROPERTY_HINT_RANGE, "0.75,1,0.05"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/tuning/distant_cell_scale", PROPERTY_HINT_RANGE, "0.75,1,0.05"), 1.0);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/responsive_history", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/demand_scheduling", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/cache_transitions", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/retain_history_on_emitter_transitions", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/minimum_cell_size", PROPERTY_HINT_RANGE, "0.01,1,0.01,or_greater"), 0.1);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/continuation_probability", PROPERTY_HINT_RANGE, "0.05,1,0.05"), 0.3);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/max_distance", PROPERTY_HINT_RANGE, "1,1000000000,0.1,or_greater"), 1000000000.0);
+
+	GLOBAL_DEF("rendering/global_illumination/rt_validation/enabled", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/rt_validation/samples_per_pixel", PROPERTY_HINT_RANGE, "1,4096,1"), 1);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/rt_validation/bounces", PROPERTY_HINT_RANGE, "1,8,1"), 2);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/rt_validation/max_distance", PROPERTY_HINT_RANGE, "1,1000,0.1,or_greater"), 50.0);
+
 	GLOBAL_DEF_RST_BASIC("rendering/lights_and_shadows/raytraced_shadows/enabled", false);
 	GLOBAL_DEF_BASIC(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/raytraced_shadows/samples_per_light", PROPERTY_HINT_RANGE, "1,16,1"), 1);
 	// Shortens every shadow ray, trading distant occlusion for traversal time.

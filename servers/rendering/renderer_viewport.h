@@ -290,6 +290,8 @@ public:
 	virtual void viewport_set_debug_draw(RID p_viewport, RSE::ViewportDebugDraw p_draw);
 
 	void viewport_set_measure_render_time(RID p_viewport, bool p_enable);
+	Dictionary viewport_get_amd_gi_diagnostics(RID p_viewport) const;
+	Dictionary viewport_get_amd_gi_preparation_status(RID p_viewport) const;
 	float viewport_get_measured_render_time_cpu(RID p_viewport) const;
 	float viewport_get_measured_render_time_gpu(RID p_viewport) const;
 

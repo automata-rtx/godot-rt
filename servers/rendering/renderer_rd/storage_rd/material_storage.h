@@ -32,6 +32,7 @@
 
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
+#include "modules/modules_enabled.gen.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -117,9 +118,42 @@ public:
 		HashMap<StringName, uint64_t> used_global_textures;
 
 		//internally by update_parameters_uniform_set
-		Vector<uint8_t> ubo_data[2]; // 0: linear buffer; 1: sRGB buffer.
-		RID uniform_buffer[2]; // 0: linear buffer; 1: sRGB buffer.
+		Vector<uint8_t> ubo_data[2]; // Indexed by p_use_linear_color: 0: sRGB; 1: linear.
+		RID uniform_buffer[2]; // Indexed by p_use_linear_color: 0: sRGB; 1: linear.
 		Vector<RID> texture_cache;
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+		struct StreamedTexture {
+			uint32_t slot;
+			RID owner;
+			bool srgb;
+		};
+		Vector<StreamedTexture> streamed_textures;
+#endif
+
+	public:
+		// Borrow the native linear uniforms and the flattened sampler sequence
+		// only for this material preparation. Never retain a pointer across edits.
+		struct RaytracingInputs {
+			const Vector<uint8_t> &uniforms;
+			const Vector<RID> &textures;
+		};
+		RaytracingInputs get_raytracing_inputs() {
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+			// 4.8 can patch an existing uniform set in place. Only streamed
+			// slots can change without the material being marked dirty.
+			for (const StreamedTexture &binding : streamed_textures) {
+				const TextureStorage::Texture *tex = TextureStorage::get_singleton()->get_texture(binding.owner);
+				RID current;
+				if (tex) {
+					current = binding.srgb && tex->rd_texture_srgb.is_valid() ? tex->rd_texture_srgb : tex->rd_texture;
+				}
+				if (texture_cache[binding.slot] != current) {
+					texture_cache.write[binding.slot] = current;
+				}
+			}
+#endif
+			return { ubo_data[1], texture_cache };
+		}
 	};
 
 	struct Samplers {

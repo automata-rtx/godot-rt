@@ -50,6 +50,17 @@ Patches:
 - `0005-missing-force16-includes.patch` ([GH-125150](https://github.com/godotengine/godot/pull/125150))
 
 
+## amd_gi
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/Capsaicin
+- Version: 914b91596cd119eda85fbc1d3c7ee6ac391b1452
+- License: MIT
+
+`blue_noise.h` precomputes two spatial dimensions from the upstream sampler's
+Sobol, ranking, and scrambling tables. See `amd_gi/README.md` for regeneration.
+`LICENSE.txt` is copied from upstream.
+
+
 ## angle
 
 - Upstream: https://chromium.googlesource.com/angle/angle/

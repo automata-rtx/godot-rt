@@ -40,6 +40,8 @@
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+#include "servers/rendering/renderer_rd/environment/amd_gi.h"
+#include "servers/rendering/renderer_rd/environment/rtgi_validation.h"
 #include "servers/rendering/renderer_rd/environment/rt_scene.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
@@ -71,7 +73,7 @@
 
 namespace RendererSceneRenderImplementation {
 
-class RenderForwardClustered : public RendererSceneRenderRD, private RendererSceneRenderRD::RTShadowClient {
+class RenderForwardClustered : public RendererSceneRenderRD, private RendererSceneRenderRD::RTShadowClient, private RendererSceneRenderRD::RTGIClient {
 	RendererRD::RaytracingScene *raytracing_scene = nullptr;
 	RendererRD::RTShadows *rt_shadows = nullptr;
 	RID rt_shadow_index_fallback;
@@ -83,6 +85,20 @@ class RenderForwardClustered : public RendererSceneRenderRD, private RendererSce
 	bool is_raytracing_debug_enabled() const override { return RendererRD::RaytracingScene::debug_enabled(); }
 	bool is_raytraced_directional_available() const override;
 	bool is_raytraced_shadow_mask_available(const Ref<RenderSceneBuffers> &p_buffers) const override;
+
+	RendererRD::RTGIValidation *rtgi_validation = nullptr;
+	RendererRD::RaytracingGIScene *rtgi_scene = nullptr;
+	RendererRD::AMDGI *amd_gi = nullptr;
+	RendererRD::AMDGI *idle_amd_gi = nullptr;
+
+	RendererSceneRenderRD::RTGIClient *_get_rt_gi_client() override { return this; }
+	void configure_gi(RaytracingView &r_view) const override;
+	void update_gi(RendererRD::RaytracingGeometry &geometry, const LocalVector<RaytracingGIInstance> &p_gi_instances, const LocalVector<RID> &p_gi_lights, const Vector<RID> &p_preparation_materials, bool p_preparation_hold) override;
+	void suspend_gi() override;
+	void release_gi() override;
+	void poll_idle_pipelines() override;
+
+	static constexpr uint32_t BINDING_GI_FEEDBACK_LIGHTS = 42;
 
 	friend SceneShaderForwardClustered;
 
@@ -139,6 +155,7 @@ public:
 			RendererRD::SSEffects::SSILRenderBuffers ssil;
 			RendererRD::SSEffects::SSAORenderBuffers ssao;
 			RendererRD::SSEffects::SSRRenderBuffers ssr;
+			bool native_ssr_this_view = false;
 			RendererRD::SSEffects::SSCSRenderBuffers sscs;
 		} ss_effects_data;
 
@@ -146,7 +163,9 @@ public:
 			DEPTH_FB,
 			DEPTH_FB_ROUGHNESS,
 			DEPTH_FB_SSCS_CASTER,
-			DEPTH_FB_ROUGHNESS_VOXELGI
+			DEPTH_FB_ROUGHNESS_VOXELGI,
+			DEPTH_FB_GI_MOTION,
+			DEPTH_FB_GI_MOTION_SSCS_CASTER
 		};
 
 		RID render_sdfgi_uniform_set;
@@ -180,7 +199,7 @@ public:
 
 		RID get_color_only_fb();
 		RID get_color_pass_fb(uint32_t p_color_pass_flags);
-		RID get_depth_fb(DepthFrameBufferType p_type = DEPTH_FB);
+		RID get_depth_fb(DepthFrameBufferType p_type = DEPTH_FB, bool p_shared_velocity = false);
 		RID get_specular_only_fb();
 		RID get_velocity_only_fb();
 
@@ -233,6 +252,8 @@ private:
 		PASS_MODE_DEPTH_NORMAL_ROUGHNESS,
 		PASS_MODE_DEPTH_SSCS_CASTER,
 		PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI,
+		PASS_MODE_DEPTH_GI_MOTION,
+		PASS_MODE_DEPTH_GI_MOTION_SSCS_CASTER,
 		PASS_MODE_DEPTH_MATERIAL,
 		PASS_MODE_SDF,
 		PASS_MODE_MAX
@@ -243,6 +264,7 @@ private:
 		COLOR_PASS_FLAG_SEPARATE_SPECULAR = 1 << 1,
 		COLOR_PASS_FLAG_MULTIVIEW = 1 << 2,
 		COLOR_PASS_FLAG_MOTION_VECTORS = 1 << 3,
+		COLOR_PASS_FLAG_GI_FEEDBACK = 1 << 4,
 	};
 
 	struct GeometryInstanceSurfaceDataCache;
@@ -258,6 +280,8 @@ private:
 		bool no_gi = false;
 		uint32_t view_count = 1;
 		RID render_pass_uniform_set;
+		RID material_capture_buffer;
+		RID material_capture_pose;
 		bool force_wireframe = false;
 		Vector2 uv_offset;
 		float lod_distance_multiplier = 0.0;
@@ -330,6 +354,7 @@ private:
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR = (1 << 2),
 		SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR = (1 << 3),
 		SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS = (1 << 4),
+		SCREEN_SPACE_EFFECTS_FLAGS_USE_RT_REFLECTIONS = (1 << 5),
 		SCREEN_SPACE_EFFECTS_FLAGS_FADE_SSCS = (1 << 6),
 	};
 
@@ -839,6 +864,8 @@ private:
 	void _pre_opaque_render_rt_shadows(RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &rb, const Ref<RenderBufferDataForwardClustered> &rb_data, const RendererRD::RTShadows::PreparedFrame *p_prepared_frame = nullptr, bool p_history_valid = true);
 	void _process_sscs(const RenderDataRD *p_render_data);
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
+	RendererRD::AMDGI::Environment _get_gi_environment(RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &p_buffers, float p_exposure);
+	void _pre_opaque_render_raytraced_gi(RenderDataRD *p_render_data, const Ref<RenderSceneBuffersRD> &rb, const Ref<RenderBufferDataForwardClustered> &rb_data);
 	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
 
@@ -865,12 +892,14 @@ protected:
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
 
 	virtual void _render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region, float p_exposure_normalization) override;
-	virtual void _render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) override;
+	virtual void _render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region, RID p_capture_buffer = RID(), RID p_capture_pose = RID()) override;
 	virtual void _render_sdfgi(Ref<RenderSceneBuffersRD> p_render_buffers, const Vector3i &p_from, const Vector3i &p_size, const AABB &p_bounds, const PagedArray<RenderGeometryInstance *> &p_instances, const RID &p_albedo_texture, const RID &p_emission_texture, const RID &p_emission_aniso_texture, const RID &p_geom_facing_texture, float p_exposure_normalization) override;
 	virtual void _render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) override;
 
 public:
+	bool supports_triangle_material_capture() const override { return true; }
 	static RenderForwardClustered *get_singleton() { return singleton; }
+	const ShaderCompiler &get_material_shader_compiler() const { return scene_shader.compiler; }
 
 	ClusterBuilderSharedDataRD *get_cluster_builder_shared() { return &cluster_builder_shared; }
 	RendererRD::SSEffects *get_ss_effects() { return ss_effects; }
