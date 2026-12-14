@@ -2148,8 +2148,8 @@ RID RenderingDevice::texture_create_shared_from_slice(const TextureView &p_view,
 	ERR_FAIL_COND_V_MSG(p_slice_type == TEXTURE_SLICE_3D && src_texture->type != TEXTURE_TYPE_3D, RID(),
 			"Can only create a 3D slice from a 3D texture");
 
-	ERR_FAIL_COND_V_MSG(p_slice_type == TEXTURE_SLICE_2D_ARRAY && (src_texture->type != TEXTURE_TYPE_2D_ARRAY), RID(),
-			"Can only create an array slice from a 2D array mipmap");
+	ERR_FAIL_COND_V_MSG(p_slice_type == TEXTURE_SLICE_2D_ARRAY && src_texture->type != TEXTURE_TYPE_2D_ARRAY && src_texture->type != TEXTURE_TYPE_CUBE && src_texture->type != TEXTURE_TYPE_CUBE_ARRAY, RID(),
+			"Can only create an array slice from a 2D array or cubemap mipmap");
 
 	// Create view.
 
@@ -2183,6 +2183,8 @@ RID RenderingDevice::texture_create_shared_from_slice(const TextureView &p_view,
 		texture.type = TEXTURE_TYPE_2D;
 	} else if (p_slice_type == TEXTURE_SLICE_3D) {
 		texture.type = TEXTURE_TYPE_3D;
+	} else if (p_slice_type == TEXTURE_SLICE_2D_ARRAY) {
+		texture.type = TEXTURE_TYPE_2D_ARRAY;
 	}
 
 	RDD::TextureView tv;
@@ -8397,6 +8399,14 @@ RenderingDevice::DriverWorkarounds RenderingDevice::get_driver_workarounds() con
 
 void RenderingDevice::swap_buffers(bool p_present) {
 	ERR_RENDER_THREAD_GUARD();
+	// A checkpoint may have arrived while the previous asynchronous save was
+	// still running. Retry it even when no further pipelines are created.
+	{
+		_THREAD_SAFE_METHOD_
+		if (pipeline_cache_checkpoint_requested && pipeline_cache_enabled) {
+			_update_pipeline_cache_locked(false);
+		}
+	}
 
 	GodotProfileZoneGroupedFirst(_profile_zone, "_end_frame");
 	_end_frame();
@@ -9142,41 +9152,66 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 Vector<uint8_t> RenderingDevice::_load_pipeline_cache() {
 	DirAccess::make_dir_recursive_absolute(pipeline_cache_file_path.get_base_dir());
 
-	if (FileAccess::exists(pipeline_cache_file_path)) {
+	// Some platforms implement replacement as remove + move. A completed
+	// backup covers interruption in that gap without changing global file APIs.
+	const String path = FileAccess::exists(pipeline_cache_file_path) ? pipeline_cache_file_path : pipeline_cache_file_path + ".previous";
+	if (FileAccess::exists(path)) {
 		Error file_error;
-		Vector<uint8_t> file_data = FileAccess::get_file_as_bytes(pipeline_cache_file_path, &file_error);
+		Vector<uint8_t> file_data = FileAccess::get_file_as_bytes(path, &file_error);
 		return file_data;
 	} else {
 		return Vector<uint8_t>();
 	}
 }
 
-void RenderingDevice::update_pipeline_cache(bool p_closing) {
-	ERR_FAIL_COND(!pipeline_cache_enabled);
+void RenderingDevice::request_pipeline_cache_checkpoint() {
+	_THREAD_SAFE_METHOD_
+	// Preparation may finish on devices with a disabled or unavailable cache.
+	if (pipeline_cache_enabled) {
+		pipeline_cache_checkpoint_requested = true;
+		_update_pipeline_cache_locked(false);
+	}
+}
 
+void RenderingDevice::update_pipeline_cache(bool p_closing) {
 	_THREAD_SAFE_METHOD_
 
+	if (pipeline_cache_enabled) {
+		_update_pipeline_cache_locked(p_closing);
+	}
+}
+
+// Call with the device lock held. Shutdown must be able to release it
+// while waiting for the save task. A busy task leaves a checkpoint pending.
+void RenderingDevice::_update_pipeline_cache_locked(bool p_closing) {
 	{
 		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
 		if (still_saving) {
 			if (p_closing) {
+				// The save task takes this mutex to serialize the driver cache.
+				_thread_safe_.unlock();
 				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
+				_thread_safe_.lock();
 				pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 			} else {
 				// We can't save until the currently running save is done. We'll retry next time; worst case, we'll save when exiting.
 				return;
 			}
 		}
+		if (pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID) {
+			WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
+			pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+		}
 	}
 
 	{
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
 		ERR_FAIL_COND(!new_pipelines_cache_size);
-		size_t difference = new_pipelines_cache_size - pipeline_cache_size;
+		size_t difference = new_pipelines_cache_size > pipeline_cache_size ? new_pipelines_cache_size - pipeline_cache_size : 0;
 
 		bool must_save = false;
 
-		if (p_closing) {
+		if (p_closing || pipeline_cache_checkpoint_requested) {
 			must_save = difference > 0;
 		} else {
 			float save_interval = GLOBAL_GET("rendering/rendering_device/pipeline_cache/save_chunk_size_mb");
@@ -9186,8 +9221,10 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 		if (must_save) {
 			pipeline_cache_size = new_pipelines_cache_size;
 		} else {
+			pipeline_cache_checkpoint_requested = false;
 			return;
 		}
+		pipeline_cache_checkpoint_requested = false;
 	}
 
 	if (p_closing) {
@@ -9205,14 +9242,35 @@ void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
+		self->_thread_safe_.lock();
+		self->pipeline_cache_size = 0;
+		self->_thread_safe_.unlock();
 		return;
 	}
 	print_verbose(vformat("Updated PSO cache (%.1f MiB)", cache_blob.size() / (1024.0f * 1024.0f)));
 
-	Ref<FileAccess> f = FileAccess::open(self->pipeline_cache_file_path, FileAccess::WRITE, nullptr);
+	// Keep the previous valid cache intact if saving is interrupted.
+	String temporary_path = self->pipeline_cache_file_path + "." + itos(OS::get_singleton()->get_process_id()) + ".tmp";
+	Ref<FileAccess> f = FileAccess::open(temporary_path, FileAccess::WRITE, nullptr);
 	if (f.is_valid()) {
 		f->store_buffer(cache_blob);
+		f->flush();
+		Error error = f->get_error();
+		f.unref();
+		if (error == OK && FileAccess::exists(self->pipeline_cache_file_path)) {
+			error = DirAccess::copy_absolute(self->pipeline_cache_file_path, self->pipeline_cache_file_path + ".previous");
+		}
+		if (error == OK) {
+			error = DirAccess::rename_absolute(temporary_path, self->pipeline_cache_file_path);
+		}
+		if (error == OK) {
+			return;
+		}
 	}
+	WARN_PRINT("Could not save the pipeline cache. The previous cache is preserved; compilation may repeat next launch.");
+	self->_thread_safe_.lock();
+	self->pipeline_cache_size = 0; // Retry on a later checkpoint or clean exit.
+	self->_thread_safe_.unlock();
 }
 
 template <typename T>

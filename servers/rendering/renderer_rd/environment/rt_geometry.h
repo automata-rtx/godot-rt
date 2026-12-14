@@ -148,6 +148,9 @@ private:
 public:
 	// The buffer usage is selected once at startup, before the first mesh upload.
 	static bool is_enabled();
+	// RD requires a nonempty hit range for every TLAS instance. Inline ray
+	// queries never dispatch a hit shader, so use one record at offset zero.
+	static RD::HitShaderBindingTableRange ray_query_hit_range() { return RD::HitShaderBindingTableRange(int64_t(1) << 32); }
 	bool is_ready() const { return dequantize_pipeline.is_valid(); }
 
 	RaytracingGeometry() = default;

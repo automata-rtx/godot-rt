@@ -2251,6 +2251,15 @@ void RenderingServer::get_argument_options(const StringName &p_function, int p_i
 }
 #endif
 
+void RenderingServer::_scenario_set_amd_gi_preparation(RID p_scenario, const TypedArray<RID> &p_materials, bool p_hold) {
+	Vector<RID> materials;
+	materials.resize(p_materials.size());
+	for (int i = 0; i < p_materials.size(); i++) {
+		materials.write[i] = p_materials[i];
+	}
+	scenario_set_amd_gi_preparation(p_scenario, materials, p_hold);
+}
+
 void RenderingServer::_bind_methods() {
 	BIND_CONSTANT(RSE::NO_INDEX_ARRAY);
 	BIND_CONSTANT(RSE::ARRAY_WEIGHTS_SIZE);
@@ -2920,6 +2929,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_debug_draw", "viewport", "draw"), &RenderingServer::viewport_set_debug_draw);
 
 	ClassDB::bind_method(D_METHOD("viewport_set_measure_render_time", "viewport", "enable"), &RenderingServer::viewport_set_measure_render_time);
+	ClassDB::bind_method(D_METHOD("viewport_get_amd_gi_diagnostics", "viewport"), &RenderingServer::viewport_get_amd_gi_diagnostics);
+	ClassDB::bind_method(D_METHOD("viewport_get_amd_gi_preparation_status", "viewport"), &RenderingServer::viewport_get_amd_gi_preparation_status);
 	ClassDB::bind_method(D_METHOD("viewport_get_measured_render_time_cpu", "viewport"), &RenderingServer::viewport_get_measured_render_time_cpu);
 
 	ClassDB::bind_method(D_METHOD("viewport_get_measured_render_time_gpu", "viewport"), &RenderingServer::viewport_get_measured_render_time_gpu);
@@ -3217,6 +3228,7 @@ void RenderingServer::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("scenario_create"), &RenderingServer::scenario_create);
 	ClassDB::bind_method(D_METHOD("scenario_set_environment", "scenario", "environment"), &RenderingServer::scenario_set_environment);
+	ClassDB::bind_method(D_METHOD("scenario_set_amd_gi_preparation", "scenario", "materials", "hold"), &RenderingServer::_scenario_set_amd_gi_preparation);
 	ClassDB::bind_method(D_METHOD("scenario_set_fallback_environment", "scenario", "environment"), &RenderingServer::scenario_set_fallback_environment);
 	ClassDB::bind_method(D_METHOD("scenario_set_camera_attributes", "scenario", "effects"), &RenderingServer::scenario_set_camera_attributes);
 	ClassDB::bind_method(D_METHOD("scenario_set_compositor", "scenario", "compositor"), &RenderingServer::scenario_set_compositor);
@@ -3297,6 +3309,7 @@ void RenderingServer::_bind_methods() {
 	/* Bake 3D Object */
 
 	ClassDB::bind_method(D_METHOD("bake_render_uv2", "base", "material_overrides", "image_size"), &RenderingServer::bake_render_uv2);
+	ClassDB::bind_method(D_METHOD("bake_render_triangle_material", "mesh", "surface", "first_triangle", "triangle_count", "tile_size", "transform", "material_override"), &RenderingServer::bake_render_triangle_material, DEFVAL(0), DEFVAL(0), DEFVAL(64), DEFVAL(16), DEFVAL(Transform3D()), DEFVAL(RID()));
 
 	BIND_ENUM_CONSTANT(RSE::BAKE_CHANNEL_ALBEDO_ALPHA);
 	BIND_ENUM_CONSTANT(RSE::BAKE_CHANNEL_NORMAL);

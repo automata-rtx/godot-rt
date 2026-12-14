@@ -1,6 +1,11 @@
 #!/usr/bin/env python
 from misc.utility.scons_hints import *
 
+from misc.scripts.check_forward_plus import check_forward_plus
+
 Import("env")
+
+# These interfaces cross C++ and GLSL. Neither compiler sees both sides.
+check_forward_plus()
 
 env.add_source_files(env.servers_sources, "*.cpp")
