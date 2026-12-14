@@ -4368,6 +4368,9 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				p_instance->instance_uniforms.materials_append(p_instance->material_overlay);
 			}
 
+			// A material change can move individual caster bits while the instance
+			// remains a caster. Publish the mask independently of light dirtiness.
+			geom->shadow_caster_surface_mask = caster_surface_mask;
 			if (can_cast_shadows != geom->can_cast_shadows) {
 				//ability to cast shadows change, let lights now
 				for (const Instance *E : geom->lights) {
@@ -4378,7 +4381,6 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				geom->can_cast_shadows = can_cast_shadows;
 			}
 
-			geom->shadow_caster_surface_mask = caster_surface_mask;
 			geom->material_is_animated = is_animated;
 
 			if (p_instance->instance_uniforms.materials_finish(p_instance->self)) {
