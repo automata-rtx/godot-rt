@@ -738,7 +738,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	omni_light_count = 0;
 	spot_light_count = 0;
 	area_light_count = 0;
-	uint32_t directional_contact_shadows_count = 0;
+	p_render_data->contact_shadows.clear();
 
 	r_directional_light_soft_shadows = false;
 
@@ -797,9 +797,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				light_data.shadow_opacity = (p_using_shadows && light->shadow)
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
-				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
-						? directional_contact_shadows_count++
-						: 0xffffffff;
+				// Assign the layer and its producer together, including suns that
+				// do not need a cascade pass in a raytracing build.
+				light_data.sscs_index = UINT32_MAX;
+				if (p_render_data->collect_contact_shadows && light_data.shadow_opacity > 0.001 && light->allow_contact_shadows) {
+					light_data.sscs_index = p_render_data->contact_shadows.size();
+					p_render_data->contact_shadows.push_back({ direction, float(light->param[RSE::LIGHT_PARAM_CONTACT_SHADOW_BLUR]) });
+				}
 
 				float angular_diameter = light->param[RSE::LIGHT_PARAM_SIZE];
 				if (angular_diameter > 0.0) {

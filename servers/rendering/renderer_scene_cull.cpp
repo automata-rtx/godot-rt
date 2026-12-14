@@ -4353,6 +4353,10 @@ void RendererSceneCull::_update_dirty_instance(Instance *p_instance) const {
 				geom->can_cast_shadows = can_cast_shadows;
 			}
 
+			// Contact-only classification is per instance, independent of the
+			// camera, light range and per-frame acceleration structure budget.
+			const bool casts_geometry_shadows = can_cast_shadows && (p_instance->base_type == RSE::INSTANCE_MESH || p_instance->base_type == RSE::INSTANCE_MULTIMESH);
+			geom->geometry_instance->set_contact_only_caster(!casts_geometry_shadows);
 			geom->material_is_animated = is_animated;
 
 			if (p_instance->instance_uniforms.materials_finish(p_instance->self)) {

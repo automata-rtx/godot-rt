@@ -8,6 +8,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
 layout(r8, set = 0, binding = 1) uniform restrict writeonly image2D output_shadow;
+layout(set = 0, binding = 2) uniform sampler2D caster_mask;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 screen_size;
@@ -16,6 +17,8 @@ layout(push_constant, std430) uniform Params {
 	float surface_thickness;
 	float blur;
 	float taa_frame_count;
+	float thin_caster_hardness;
+	uint restrict_casters;
 }
 params;
 
@@ -23,9 +26,14 @@ params;
 #ifndef READ_COUNT
 #define READ_COUNT 2
 #endif
+#ifndef SAMPLE_COUNT
 #define SAMPLE_COUNT ((READ_COUNT - 1) * WAVE_SIZE - 1)
-#define HARD_SHADOW_SAMPLES 4
 #define FADE_OUT_SAMPLES 8
+#endif
+#define HARD_SHADOW_SAMPLES 4
+#if SAMPLE_COUNT + WAVE_SIZE > READ_COUNT * WAVE_SIZE
+#error Contact shadow march exceeds shared depth storage
+#endif
 
 // Reverse-Z
 #define DEPTH_NEAR 1.0
@@ -128,9 +136,7 @@ void main() {
 	float sample_distance[READ_COUNT];
 	float depth_thickness_scale[READ_COUNT];
 
-	bool is_edge = false;
-	ivec2 write_xy = ivec2(pixel_pos);
-	const float edge_skip = 1e20;
+	ivec2 write_xy = ivec2(floor(pixel_pos));
 	for (int i = 0; i < READ_COUNT; i++) {
 		vec2 read_xy = floor(pixel_pos);
 		float minor_axis = x_major_axis ? pixel_pos.y : pixel_pos.x;
@@ -147,9 +153,6 @@ void main() {
 
 		depth_thickness_scale[i] = abs(DEPTH_FAR - depths.x);
 		bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * BILINEAR_THRESHOLD;
-		if (i == 0) {
-			is_edge = use_point_filter;
-		}
 
 		// The pixel starts sampling at this depth
 		sampling_depth[i] = depths.x;
@@ -176,6 +179,10 @@ void main() {
 		}
 
 		int idx = (i * WAVE_SIZE) + thread_id;
+		// Keep every receiver's depth. Only filter the potential blockers.
+		if (params.restrict_casters != 0u && textureLod(caster_mask, uv, 0.0).r < 0.5) {
+			stored_depth = 1e10;
+		}
 		DepthData[idx] = stored_depth;
 		pixel_pos += group_delta;
 	}
@@ -184,7 +191,7 @@ void main() {
 	barrier();
 
 	// Check if a pixel is beyond the far plane (can't be shaded)
-	if (sampling_depth[0] <= DEPTH_FAR) {
+	if (any(lessThan(write_xy, ivec2(0))) || any(greaterThanEqual(write_xy, params.screen_size)) || sampling_depth[0] <= DEPTH_FAR) {
 		return;
 	}
 
@@ -225,11 +232,13 @@ void main() {
 		shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta + fade_out);
 	}
 
-	// Increase base shadow contrast
-	shadow_value = clamp(shadow_value * 2.0 - 1, 0.0, 1.0);
-	hard_shadow = clamp(hard_shadow * 2.0 - 1, 0.0, 1.0);
-
-	// Average the 4 buckets, then take the harder of hard_shadow and averaged result
-	float shadow = min(hard_shadow, dot(shadow_value, vec4(0.25)));
+	// Zero preserves the 4.8 average. At one, a single thin blade can cast
+	// a full shadow without increasing the depth tolerance of the entire scene.
+	float hardness = params.thin_caster_hardness;
+	float contrast = mix(2.0, 4.0, hardness);
+	shadow_value = clamp(shadow_value * contrast + (1.0 - contrast), 0.0, 1.0);
+	hard_shadow = clamp(hard_shadow * contrast + (1.0 - contrast), 0.0, 1.0);
+	float strongest = min(min(shadow_value.x, shadow_value.y), min(shadow_value.z, shadow_value.w));
+	float shadow = min(hard_shadow, mix(dot(shadow_value, vec4(0.25)), strongest, hardness));
 	imageStore(output_shadow, write_xy, vec4(shadow, 0.0, 0.0, 0.0));
 }

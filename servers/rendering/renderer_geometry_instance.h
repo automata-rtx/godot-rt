@@ -61,6 +61,7 @@ public:
 	virtual void set_lightmap_capture(const Color *p_sh9) = 0;
 	virtual void set_instance_shader_uniforms_offset(int32_t p_offset) = 0;
 	virtual void set_cast_double_sided_shadows(bool p_enable) = 0;
+	virtual void set_contact_only_caster(bool p_enable) {}
 
 	virtual void reset_motion_vectors() = 0;
 

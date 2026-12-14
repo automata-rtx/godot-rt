@@ -172,6 +172,9 @@ public:
 	struct SSCSSettings {
 		RSE::ScreenSpaceContactShadowsLength quality = RSE::SCREEN_SPACE_CONTACT_SHADOWS_LENGTH_MEDIUM;
 		float surface_thickness = 0.01f;
+		float thin_caster_hardness = 0.0f;
+		bool compact_lengths = false;
+		RID caster_mask;
 	};
 
 	void sscs_allocate_buffers(Ref<RenderSceneBuffersRD> p_render_buffers, SSCSRenderBuffers &p_sscs_buffers, uint32_t p_contact_shadow_count);
@@ -521,7 +524,8 @@ private:
 		SCREEN_SPACE_CONTACT_SHADOWS_LOW_QUALITY,
 		SCREEN_SPACE_CONTACT_SHADOWS_MEDIUM_QUALITY,
 		SCREEN_SPACE_CONTACT_SHADOWS_HIGH_QUALITY,
-		SCREEN_SPACE_CONTACT_SHADOWS_MAX
+		SCREEN_SPACE_CONTACT_SHADOWS_COMPACT_OFFSET,
+		SCREEN_SPACE_CONTACT_SHADOWS_MAX = SCREEN_SPACE_CONTACT_SHADOWS_COMPACT_OFFSET * 2
 	};
 
 	struct ScreenSpaceContactShadows {
@@ -539,7 +543,10 @@ private:
 		float surface_thickness;
 		float blur;
 		float taa_frame_count;
+		float thin_caster_hardness;
+		uint32_t restrict_casters;
 	};
+	static_assert(sizeof(ScreenSpaceContactShadowsPushConstant) == 52);
 
 	/* Subsurface scattering */
 

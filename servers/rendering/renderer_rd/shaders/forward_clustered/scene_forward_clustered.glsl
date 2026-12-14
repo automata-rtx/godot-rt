@@ -1014,6 +1014,9 @@ layout(location = 4) out float depth_output_buffer;
 
 #ifdef MODE_RENDER_NORMAL_ROUGHNESS
 layout(location = 0) out vec4 normal_roughness_output_buffer;
+#ifdef MODE_RENDER_SSCS_CASTER
+layout(location = 1) out float sscs_caster;
+#endif
 
 #ifdef MODE_RENDER_VOXEL_GI
 layout(location = 1) out uvec2 voxel_gi_buffer;
@@ -2606,6 +2609,23 @@ void fragment_shader(in SceneData scene_data) {
 						}
 					}
 
+					// Sample once. Fade with direct shadows before the baked-light handoff,
+					// or retain 4.8's independent contacts after the distance fade.
+					float contact = 1.0;
+					bool fade_contact = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_FADE_SSCS);
+					bool has_contact = bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS) && directional_lights.data[i].sscs_index != 0xFFFFFFFFu;
+					if (has_contact) {
+#ifdef USE_MULTIVIEW
+						float sscs_layer = float(directional_lights.data[i].sscs_index * 2u + uint(ViewIndex));
+#else
+						float sscs_layer = float(directional_lights.data[i].sscs_index);
+#endif // USE_MULTIVIEW
+						contact = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, sscs_layer), 0.0).r;
+						if (fade_contact) {
+							shadow = min(shadow, contact);
+						}
+					}
+
 #ifdef USE_LIGHTMAP
 					if (shadowmask_mode == LIGHTMAP_SHADOWMASK_MODE_REPLACE) {
 						shadow = mix(shadow, shadowmask, smoothstep(directional_lights.data[i].fade_from, directional_lights.data[i].fade_to, vertex.z)); //done with negative values for performance
@@ -2625,16 +2645,8 @@ void fragment_shader(in SceneData scene_data) {
 
 #undef BIAS_FUNC
 
-					//process sscs
-					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS) && directional_lights.data[i].sscs_index != 0xFFFFFFFF) {
-#ifdef USE_MULTIVIEW
-						float sscs_layer = float(directional_lights.data[i].sscs_index * 2u + uint(ViewIndex));
-#else
-					float sscs_layer = float(directional_lights.data[i].sscs_index);
-#endif // USE_MULTIVIEW
-						float sscs_shadow = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, sscs_layer), 0.0).r;
-
-						shadow = min(shadow, sscs_shadow);
+					if (has_contact && !fade_contact) {
+						shadow = min(shadow, contact);
 					}
 				} // shadows
 
@@ -3111,6 +3123,9 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifdef MODE_RENDER_NORMAL_ROUGHNESS
 	normal_roughness_output_buffer = vec4(encode24(normal) * 0.5 + 0.5, roughness);
+#ifdef MODE_RENDER_SSCS_CASTER
+	sscs_caster = float(bool(instances.data[instance_index].flags & INSTANCE_FLAGS_SSCS_CASTER));
+#endif
 
 	// We encode the dynamic static into roughness.
 	// Values over 0.5 are dynamic, under 0.5 are static.

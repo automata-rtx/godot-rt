@@ -357,6 +357,11 @@ SSEffects::SSEffects() {
 			sscs_modes.push_back("\n#define READ_COUNT 2\n");
 			sscs_modes.push_back("\n#define READ_COUNT 3\n");
 			sscs_modes.push_back("\n#define READ_COUNT 4\n");
+			// Each lane supplies one depth per block. The last lane needs
+			// SAMPLE_COUNT more entries after its own.
+			sscs_modes.push_back("\n#define READ_COUNT 2\n#define SAMPLE_COUNT 32\n#define FADE_OUT_SAMPLES 5\n");
+			sscs_modes.push_back("\n#define READ_COUNT 2\n#define SAMPLE_COUNT 60\n#define FADE_OUT_SAMPLES 8\n");
+			sscs_modes.push_back("\n#define READ_COUNT 3\n#define SAMPLE_COUNT 96\n#define FADE_OUT_SAMPLES 12\n");
 			sscs.sscs_shader.initialize(sscs_modes);
 			sscs.sscs_shader_version = sscs.sscs_shader.version_create();
 
@@ -1800,14 +1805,11 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 	RD::get_singleton()->draw_command_begin_label("SSCS Main");
 
 	uint32_t view_count = p_render_buffers->get_view_count();
-	RID sscs_shader = sscs.sscs_shader.version_get_shader(sscs.sscs_shader_version, 0);
-
-	Projection correction;
-	correction.set_depth_correction(true);
+	const uint32_t mode = uint32_t(p_settings.quality) + (p_settings.compact_lengths ? uint32_t(SCREEN_SPACE_CONTACT_SHADOWS_COMPACT_OFFSET) : 0u);
+	RID sscs_shader = sscs.sscs_shader.version_get_shader(sscs.sscs_shader_version, mode);
 
 	for (uint32_t v = 0; v < view_count; v++) {
-		// Calculate light coordinate in screen space
-		Projection projection = correction * p_projections[v];
+		const Projection &projection = p_projections[v];
 		Vector4 projected_light = projection.xform(Vector4(p_light_direction.x, p_light_direction.y, p_light_direction.z, 0));
 
 		const int wave_size = 64;
@@ -1834,7 +1836,13 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 					projected_light.y * p_sscs_buffers.size.height * 0.5,
 					projected_light.z,
 					0);
-			light = light / MAX(Math::abs(light.x), Math::abs(light.y));
+			const real_t span = MAX(Math::abs(light.x), Math::abs(light.y));
+			if (span <= 1e-6) {
+				// Looking along an orthographic light: no screen-space travel.
+				// This layer was cleared to fully lit before dispatch.
+				continue;
+			}
+			light /= span;
 
 			bound_start = Vector2i(
 					light.x > 0 && light.x < Math::abs(light.y) ? -1 : 0,
@@ -1847,13 +1855,15 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 		Size2i bound_size = bound_end - bound_start;
 
 		RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, sscs.sscs_pipelines[p_settings.quality].get_rid());
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, sscs.sscs_pipelines[mode].get_rid());
 
 		ScreenSpaceContactShadowsPushConstant push_constant;
 		push_constant.screen_size[0] = p_sscs_buffers.size.width;
 		push_constant.screen_size[1] = p_sscs_buffers.size.height;
 		push_constant.surface_thickness = p_settings.surface_thickness;
 		push_constant.blur = p_blur;
+		push_constant.thin_caster_hardness = p_settings.thin_caster_hardness;
+		push_constant.restrict_casters = p_settings.caster_mask.is_valid() ? 1u : 0u;
 		push_constant.taa_frame_count = p_taa_frame_count;
 		push_constant.light_coordinates[0] = light.x;
 		push_constant.light_coordinates[1] = light.y;
@@ -1869,7 +1879,10 @@ void SSEffects::screen_space_contact_shadows(Ref<RenderSceneBuffersRD> p_render_
 		RD::Uniform u_depth_buffer(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>{ sscs.border_sampler, depth_buffer });
 		RD::Uniform u_sscs(RD::UNIFORM_TYPE_IMAGE, 1, sscs_texture);
 
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(sscs_shader, 0, u_depth_buffer, u_sscs), 0);
+		// The unrestricted shader branch never reads the fallback descriptor.
+		RID caster_mask = p_settings.caster_mask.is_valid() ? p_settings.caster_mask : depth_buffer;
+		RD::Uniform u_casters(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>{ sscs.border_sampler, caster_mask });
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(sscs_shader, 0, u_depth_buffer, u_sscs, u_casters), 0);
 
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
 		RD::get_singleton()->compute_list_dispatch(compute_list, wave_size, bound_size.x, bound_size.y);
