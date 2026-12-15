@@ -1652,7 +1652,9 @@ String RendererSceneRenderRD::debug_get_upscaler_status(const Ref<RenderSceneBuf
 #ifdef STREAMLINE_ENABLED
 	const Ref<RenderSceneBuffersRD> rb = p_render_buffers;
 	StreamlineVK *streamline = StreamlineVK::get_singleton();
-	if (rb.is_null() || streamline == nullptr || !rb->has_streamline_viewport()) {
+	// Streamline retains its last configuration across one-shot captures and
+	// upscaler switches. Only report that preset while these buffers use DLSS.
+	if (rb.is_null() || rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_DLSS || streamline == nullptr || !rb->has_streamline_viewport()) {
 		return String();
 	}
 	// View 0: a debug overlay reports the one the reader is looking at, and the editor is never
