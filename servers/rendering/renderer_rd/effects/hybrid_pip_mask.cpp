@@ -99,7 +99,8 @@ bool HybridPiPMask::upload(const RenderSceneBuffers::HybridPiPConfiguration &p_c
 			*dst++ = vertex.x;
 			*dst++ = vertex.y;
 			*dst++ = vertex.z;
-			*dst++ = glass ? 1.0f : 0.0f;
+			// R8 classes: clear = scene, 1/4 = housing, 1 = visible glass.
+			*dst++ = glass ? 1.0f : 0.25f;
 		}
 	}
 	vertices = rd->vertex_buffer_create(data.size(), data);
@@ -143,7 +144,7 @@ bool HybridPiPMask::ensure_targets(Size2i p_size) {
 	return true;
 }
 
-bool HybridPiPMask::draw(const RenderSceneBuffers::HybridPiPConfiguration &p_config, const Projection &p_camera, Size2i p_output, Rect2i p_coverage, Rect2i &r_rect) {
+bool HybridPiPMask::draw(const RenderSceneBuffers::HybridPiPConfiguration &p_config, const Projection &p_camera, Size2i p_output, Rect2i p_coverage, bool p_extend_housing, Rect2i &r_rect) {
 	r_rect = Rect2i();
 	if (p_config.mask_lens.is_empty() || !upload(p_config)) {
 		return false;
@@ -179,9 +180,12 @@ bool HybridPiPMask::draw(const RenderSceneBuffers::HybridPiPConfiguration &p_con
 	// An offscreen lens still draws an empty mask rather than exposing the fallback.
 	const Point2i begin = Point2i(lower.floor());
 	const Size2i span = Point2i(upper.ceil()) - begin;
+	// Extra mask coverage only, never enlarge the rendered view. Leave room
+	// under the housing for the FG continuation and its outer safety margin.
+	const int margin = p_extend_housing ? 80 : 8;
 	Size2i size = capacity;
 	for (int axis = 0; axis < 2; axis++) {
-		size[axis] = MIN(p_output[axis], MAX(size[axis], ((span[axis] + 16 + 63) / 64) * 64));
+		size[axis] = MIN(p_output[axis], MAX(size[axis], ((span[axis] + 2 * margin + 63) / 64) * 64));
 	}
 	if (!ensure_targets(size)) {
 		return false;

@@ -61,8 +61,9 @@ class HybridPiP {
 		float background_jitter[2];
 		float native_jitter[2];
 		uint32_t lens_only;
+		uint32_t extend_housing;
 	};
-	static_assert(sizeof(GuidePushConstant) == 124);
+	static_assert(sizeof(GuidePushConstant) == 128);
 #endif
 
 public:
@@ -145,7 +146,7 @@ public:
 
 	// The first uniform warm-up draw also primes the persistent FG outputs.
 	bool compose_guides(const Ref<HybridPiPViewData> &p_data, const GuideSource &p_background, const GuideSource *p_native,
-			const Size2i &p_size, bool p_reset, RID &r_depth, RID &r_motion);
+			const Size2i &p_size, bool p_reset, bool p_extend_housing, RID &r_depth, RID &r_motion);
 #endif
 
 	HybridPiP();

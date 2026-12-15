@@ -1431,6 +1431,11 @@ bool StreamlineVK::frame_generation_capture_hudless(uint32_t p_viewport, RID p_s
 		format.height = source_format.height;
 		format.usage_bits = RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_TO_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 
+		// The optional optic pass writes only to the SDR copy. Keep the
+		// allocation stable when moving between ordinary and regional frames.
+		if (format.format == RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM) {
+			format.usage_bits |= RenderingDevice::TEXTURE_USAGE_STORAGE_BIT;
+		}
 		state->hudless_texture = rendering_device->texture_create(format, RenderingDevice::TextureView());
 		ERR_FAIL_COND_V(state->hudless_texture.is_null(), false);
 		state->hudless_format = source_format.format;

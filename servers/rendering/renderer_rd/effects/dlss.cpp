@@ -38,13 +38,18 @@
 using namespace RendererRD;
 
 DLSSEffect::DLSSEffect() {
-	Vector<String> single;
-	single.push_back("");
-	reactive_shader.initialize(single);
+	Vector<String> variants;
+	variants.push_back("");
+	variants.push_back("#define OPTIC_OVERLAY\n");
+	reactive_shader.initialize(variants);
 	reactive_shader_version = reactive_shader.version_create();
 	RID compiled = reactive_shader.version_get_shader(reactive_shader_version, 0);
 	if (compiled.is_valid()) {
 		reactive_pipeline = RD::get_singleton()->compute_pipeline_create(compiled);
+	}
+	compiled = reactive_shader.version_get_shader(reactive_shader_version, 1);
+	if (compiled.is_valid()) {
+		optic_pipeline = RD::get_singleton()->compute_pipeline_create(compiled);
 	}
 }
 
@@ -54,7 +59,7 @@ DLSSEffect::~DLSSEffect() {
 	}
 }
 
-bool DLSSEffect::build_reactive_mask(RID p_color, RID p_dest, const Size2i &p_size, float p_scale) {
+bool DLSSEffect::build_reactive_mask(RID p_color, RID p_dest, const Size2i &p_size, float p_scale, const DLSSOpticOverlay *p_optic, RID p_hudless) {
 	if (!reactive_pipeline.is_valid() || p_color.is_null() || p_dest.is_null() || p_size.x <= 0 || p_size.y <= 0) {
 		return false;
 	}
@@ -73,18 +78,37 @@ bool DLSSEffect::build_reactive_mask(RID p_color, RID p_dest, const Size2i &p_si
 	dest.binding = 1;
 	dest.append_id(p_dest);
 
-	RID compiled = reactive_shader.version_get_shader(reactive_shader_version, 0);
-	RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(compiled, 0, source, dest);
+	const RID compiled = reactive_shader.version_get_shader(reactive_shader_version, p_optic ? 1 : 0);
+	RID uniform_set;
+	OpticPushConstant constants = {};
+	if (p_optic) {
+		if (!supports_optic_overlay() || p_hudless.is_null() || p_optic->color.is_null() || p_optic->mask.is_null()) {
+			return false;
+		}
+		uniform_set = UniformSetCacheRD::get_singleton()->get_cache(compiled, 0, source, dest,
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>{ nearest, p_optic->mask }),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>{ nearest, p_optic->color }),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_hudless));
+		for (int i = 0; i < 2; i++) {
+			constants.mask_origin[i] = p_optic->mask_origin[i];
+			constants.source_origin[i] = p_optic->source_origin[i];
+		}
+	} else {
+		uniform_set = UniformSetCacheRD::get_singleton()->get_cache(compiled, 0, source, dest);
+	}
+	if (uniform_set.is_null()) {
+		return false;
+	}
 
-	ReactivePushConstant push = {};
+	ReactivePushConstant &push = constants.base;
 	push.size[0] = p_size.x;
 	push.size[1] = p_size.y;
 	push.scale = p_scale;
 
 	RD::ComputeListID list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(list, reactive_pipeline);
+	RD::get_singleton()->compute_list_bind_compute_pipeline(list, p_optic ? optic_pipeline : reactive_pipeline);
 	RD::get_singleton()->compute_list_bind_uniform_set(list, uniform_set, 0);
-	RD::get_singleton()->compute_list_set_push_constant(list, &push, sizeof(push));
+	RD::get_singleton()->compute_list_set_push_constant(list, &constants, p_optic ? sizeof(constants) : sizeof(push));
 	RD::get_singleton()->compute_list_dispatch_threads(list, p_size.x, p_size.y, 1);
 	RD::get_singleton()->compute_list_end();
 	return true;
@@ -243,6 +267,7 @@ void DLSSFrameGeneration::present(DLSSEffect &p_effect, RID p_target, const Rect
 		release_ui_alpha();
 	}
 	bool tag_ui = false;
+	const bool use_optic = p_params.optic.color.is_valid();
 	if (p_params.capture_ui_alpha) {
 		if (ui_alpha.is_null()) {
 			RD::TextureFormat format;
@@ -256,9 +281,13 @@ void DLSSFrameGeneration::present(DLSSEffect &p_effect, RID p_target, const Rect
 				RD::get_singleton()->set_resource_name(ui_alpha, "Streamline UI Alpha");
 			}
 		}
-		tag_ui = p_effect.build_reactive_mask(p_params.hudless_source, ui_alpha, p_rect.size, 1.0f);
+		tag_ui = p_effect.build_reactive_mask(p_params.hudless_source, ui_alpha, p_rect.size, 1.0f, use_optic ? &p_params.optic : nullptr, hudless);
 	}
 
+	// Never interpolate extended guides against the unmodified housing.
+	if (use_optic && !tag_ui) {
+		return;
+	}
 	if (!streamline->frame_generation_set_enabled(p_params.viewport, true, p_screen_size, p_params.internal_size, tag_ui)) {
 		return;
 	}
@@ -277,7 +306,8 @@ void DLSSFrameGeneration::present(DLSSEffect &p_effect, RID p_target, const Rect
 	args->camera.fov_y = p_params.fov_y;
 	args->camera.aspect = p_params.aspect;
 	// Reset interpolation across a projection cut without retiring the FG owner.
-	args->camera.reset = p_params.reset_accumulation || p_params.regional != previous_regional;
+	args->camera.reset = p_params.reset_accumulation || p_params.regional != previous_regional || use_optic != previous_optic;
+	previous_optic = use_optic;
 	previous_regional = p_params.regional;
 	args->camera.orthographic = p_params.orthographic;
 

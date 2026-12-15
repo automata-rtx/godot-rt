@@ -441,7 +441,7 @@ void HybridPiP::HybridPiPViewData::release_guides() {
 }
 
 bool HybridPiP::compose_guides(const Ref<HybridPiPViewData> &p_data, const GuideSource &p_background, const GuideSource *p_native,
-		const Size2i &p_size, bool p_reset, RID &r_depth, RID &r_motion) {
+		const Size2i &p_size, bool p_reset, bool p_extend_housing, RID &r_depth, RID &r_motion) {
 	if (!valid || pipelines[MODE_FRAME_GENERATION].is_null() || p_data.is_null() || p_size.x <= 0 || p_size.y <= 0) {
 		return false;
 	}
@@ -486,6 +486,7 @@ bool HybridPiP::compose_guides(const Ref<HybridPiPViewData> &p_data, const Guide
 	}
 
 	GuidePushConstant params = p_native ? p_data->mapping : GuidePushConstant();
+	params.extend_housing = p_extend_housing;
 	const Point2i crop(params.crop_position[0], params.crop_position[1]);
 	const Point2i lens = crop - Point2i(params.source_offset[0], params.source_offset[1]);
 	for (int i = 0; i < 2; i++) {

@@ -821,6 +821,31 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			capture_ui_alpha = frame_generation_requested && !using_hdr && !using_scaling_pass && !use_smaa && !dest_is_msaa_2d &&
 					bool(GLOBAL_GET("rendering/streamline/hud_mask"));
 			tonemap.clear_ui_alpha = capture_ui_alpha;
+			// Only the HUD-less FG input needs the unoccluded color. Prepare it
+			// with the scene's exposure and color transform, without screen glow.
+			FrameGenerationGuides &guides = frame_generation_guides;
+			if (capture_ui_alpha && guides.optic_source.is_valid() &&
+					RD::get_singleton()->texture_get_format(texture_storage->render_target_get_rd_texture(render_target)).format == RD::DATA_FORMAT_R8G8B8A8_UNORM) {
+				const StringName context = SNAME("HybridPiP_FG");
+				const StringName color = SNAME("optic");
+				if (rb->has_texture(context, color)) {
+					const RD::TextureFormat format = rb->get_texture_format(context, color);
+					if (Size2i(format.width, format.height) != guides.optic_size) {
+						rb->clear_context(context);
+					}
+				}
+				const RID mapped = rb->create_texture(context, color, RD::DATA_FORMAT_R8G8B8A8_UNORM,
+						RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, guides.optic_size, 1);
+				const RID framebuffer = mapped.is_valid() ? FramebufferCacheRD::get_singleton()->get_cache(mapped) : RID();
+				if (framebuffer.is_valid()) {
+					RendererRD::ToneMapper::TonemapSettings optic_settings = tonemap;
+					optic_settings.texture_size = guides.optic_size;
+					optic_settings.dest_texture_size = guides.optic_size;
+					optic_settings.use_glow = false;
+					tone_mapper->tonemapper(guides.optic_source, framebuffer, optic_settings);
+					guides.optic.color = mapped;
+				}
+			}
 #endif
 			tone_mapper->tonemapper(color_texture, dest_fb, tonemap);
 		} else {
@@ -1584,6 +1609,7 @@ void RendererSceneRenderRD::_process_frame_generation(const Ref<RenderSceneBuffe
 	params.render_target = render_target;
 	params.capture_ui_alpha = capture_ui_alpha;
 	params.regional = frame_generation_guides.regional;
+	params.optic = frame_generation_guides.optic;
 	params.reset_accumulation = RSG::viewport->needs_temporal_reset() || frame_generation_guides.reset;
 	params.output_size = p_render_buffers->get_target_size();
 	params.internal_size = frame_generation_owner->get_internal_size();
