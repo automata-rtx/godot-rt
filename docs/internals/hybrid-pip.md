@@ -12,17 +12,21 @@ The combined 4.8 renderer builds on [Streamline](dlss.md) and the shared lightin
 
 ## Native-density lens visibility
 
-`HybridPiPMask` uploads a single non-indexed vertex buffer on geometry revision changes. Its fourth component marks glass (1) or housing (0). One double-sided draw uses reverse-Z D32 depth and an R8 visibility target. Draw housing last to win equal-depth ties. Keep these attachments independent of the scene depth and GI. Neither the lens nor the housing goes through a second lighting pass.
+`HybridPiPMask` uploads a single non-indexed vertex buffer on geometry revision changes. Its fourth component marks glass (1) or housing (0.25), leaving zero for empty space. One double-sided draw uses reverse-Z D32 depth and an R8 visibility target. Draw housing last to win equal-depth ties. Keep these attachments independent of the scene depth and GI. Neither the lens nor the housing goes through a second lighting pass.
 
 Project the lens bounds with the unjittered parent camera. Round the target capacity up in blocks of 64 pixels and retain it through ordinary ADS transitions. Use `HybridPiPRegion::crop_projection` before applying Vulkan Y and depth correction. The target moves on whole output pixels. Scissor to the available source footprint. Outside the mask use zero coverage. Composition and blur read binding 7 and 4 respectively. FG reads binding 7 using the exact destination pixel selected by its guide grid. An empty mask rectangle selects the old polygon path. Geometry changes reset interpolation history.
 
-## Streamline frame generation prototype
+## Streamline frame generation
 
 The ordinary viewport owns the FG handle and defines the guide dimensions through ADS. Each region still uses its own SR handle and jitter. The uniform warm-up draw prepares persistent R32F depth and RG16F velocity textures. Release them with the scope compositor. Submit one scene color copy after tone mapping, then use the existing HUD coverage and final presentation path.
 
 `MODE_FRAME_GENERATION` selects the region in output coordinates using the same aperture and integer translation as color. Read reverse-Z depth and motion together from the nearest jittered raster texel using each child's valid extent. Motion is previous UV minus current UV. Map it back into output UV using the crop extent for ordinary inner samples or the reconstructed extent for magnified samples. Add the previous display origin minus the current origin in pixels before normalizing. A moving crop is already included in child projection history. Applying another camera correction would double count it.
 
-Reset FG history across projection switches and discontinuities. A held image or failed guide pass skips interpolation. The SDK receives one parent camera, so high zoom, eye-box darkening and disocclusions along the aperture remain visual validation targets.
+For a lens-only mesh with HUD masking, reserve 80 output pixels per side in the visibility target instead of 8. This changes mask capacity only. Composition and blur accept only the glass class. Keep the eye-box attenuation and integer source translation on the visible path.
+
+On a direct SDR RGBA8 target with HUD capture, tone-map the already reconstructed lens separately without screen glow. Cache this texture on the regional parent and invalidate its context on size changes. Resolve guides after tone mapping so a missing continuation falls back to the ordinary guide path. In the HUD alpha pass, mark housing as covered and write hidden color into the private HUD-less copy underneath it. The color and guide shaders must share `hybrid_pip_housing_inc.glsl`. Both use the same 16-output-pixel inset and translated source bounds, even at different grid resolutions. Keep the outer silhouette on background guides. Never submit extended guides if HUD composition fails.
+
+Reset FG history across overlay changes, projection switches and discontinuities. A held image or failed guide pass skips interpolation. The SDK receives one parent camera, so high zoom, eye-box darkening and disocclusions along the aperture remain visual validation targets.
 
 ## Resident ADS lifecycle
 
