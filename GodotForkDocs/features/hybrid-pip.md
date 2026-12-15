@@ -129,7 +129,7 @@ custom sky FOV, volumetric fog, SDFGI/VoxelGI/SSIL, SSR when not replaced by GI
 reflections, external depth, debug rendering, orthographic/multiview cameras,
 reflection probes and partial render regions. KEEP/CANVAS/CAMERA_FEED environment
 backgrounds also use uniform rendering. Ordinary fog, sky, fixed exposure,
-VBAO/contact shadows and the fork's RT shadows have regional adapters.
+and native contact shadows can be used. The combined build adds VBAO and RT lighting adapters.
 
 A visible material with `BaseMaterial3D.use_fov_override` writes the projection matrix. For a separate hip-fire weapon FOV, use the ordinary material variant before scoped warm-up or activation. Equal FOV values still trigger the shader compatibility check. Independent weapon-FOV reconstruction for GI and RT shadows is outside the current renderer contract.
 
