@@ -46,4 +46,4 @@ This is GI preparation, not a universal asset or raster-shader prewarmer. Future
 materials absent from the supplied list still prepare asynchronously when first
 encountered. Loading new shaders can temporarily restore native lighting.
 
-Engine implementers: see `docs/internals/amd-gi.md`, `tests/servers/rendering/test_amd_gi_pipeline_preparation.cpp`, and the RenderingServer class reference in the fork repository.
+For engine changes see `docs/internals/amd-gi-preparation.md`, `tests/servers/rendering/test_amd_gi_pipeline_preparation.cpp`, and the RenderingServer class reference in the fork repository.
