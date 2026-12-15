@@ -19,6 +19,8 @@ Select **DLSS** as the viewport's 3D scaling mode (`Viewport.SCALING_3D_MODE_DLS
 
 For DLSS or FSR 2 on a SubViewport, choose a continuous update mode such as **When Visible** or **Always**. Disabling updates pauses the view without changing its scaling mode. **Once** uses bilinear scaling for a single capture. Returning to continuous updates restores the requested upscaler when available. Check `RenderingServer.viewport_get_effective_scaling_3d_mode(viewport_rid)` after drawing.
 
+Use `RenderingServer.viewport_get_upscaler_status(viewport_rid)` for the DLSS mode and preset text when available. It can be empty before a successful resolve or when another upscaler is active. Never parse this display string to drive gameplay. The effective mode describes the configured viewport. Regional builds report their child input and target sizes through HybridPiP status instead. Avoid separate viewport TAA with DLSS or FSR 2.
+
 ## Live settings under rendering/streamline
 
 - `frame_generation` defaults off. Use a standalone game with one opaque SDR 3D view directly presented to the main window. A 1:1 rectangle is supported. The editor can upscale its 3D view but cannot generate frames. Offscreen SubViewports, XR, split views, HDR output and scaled window blits do not qualify.
