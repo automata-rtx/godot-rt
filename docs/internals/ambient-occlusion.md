@@ -19,6 +19,10 @@ Base the feature on stock Forward+ SSAO. No changes to material shaders, render-
 - Write white-for-open visibility once to `RB_SCOPE_SSAO/RB_FINAL` (R8_UNORM). Use the same format and usage as standard SSAO. Clear only `RB_SCOPE_GTAO` when the gather size changes or the view stops using it. Full viewport reconfiguration drops both contexts. Never clear the shared final texture while changing only the gather rate.
 - Multiview, orthographic, targets with both axes below 16, unavailable pipelines or incomplete scratch buffers take the standard SSAO route that frame. This avoids sampling a previous frame on a failed VBAO setup. The fallback still needs valid upstream inputs and memory.
 
+## Combined views
+
+In the combined 4.8 build, run the existing SSAO dispatch per active HybridPiP region. Use local depth, normals and screen UVs. Retain the ordinary view for fallback. Test changing the Environment method with a shared resource and then a private copy. Check both ambient and contact shading at the actual internal resolution.
+
 ## Validation before shipping
 
 Compile editor and template objects, both filter modes and the other two compute shaders. Check descriptor sets, push offsets and XML defaults. For rendered testing use a fixed perspective scene with thin rails, a wall corner and a floor contact. Compare AO disabled, standard, bitmask and continuous horizon in the SSAO debug view and final image. Switch methods live, resize to odd dimensions, try all rates, change fade through RenderingServer and toggle SSIL and MSAA. Check orthographic and multiview fallback. Repeat with contact shadows in the integration build. Compare the same camera and settings with the previous fork before claiming image parity or measuring cost.

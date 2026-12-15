@@ -18,6 +18,8 @@ Project the lens bounds with the unjittered parent camera. Round the target capa
 
 ## Streamline frame generation
 
+See [Streamline presentation](dlss.md), [shared RT startup](shared-raytracing.md), [GI preparation](amd-gi-preparation.md) and [runtime checks](../validation/hybrid_pip/README.md). Keep the regional route disabled when the integrated AMD GI eligibility check fails.
+
 The ordinary viewport owns the FG handle and defines the guide dimensions through ADS. Each region still uses its own SR handle and jitter. The uniform warm-up draw prepares persistent R32F depth and RG16F velocity textures. Release them with the scope compositor. Submit one scene color copy after tone mapping, then use the existing HUD coverage and final presentation path.
 
 `MODE_FRAME_GENERATION` selects the region in output coordinates using the same aperture and integer translation as color. Read reverse-Z depth and motion together from the nearest jittered raster texel using each child's valid extent. Motion is previous UV minus current UV. Map it back into output UV using the crop extent for ordinary inner samples or the reconstructed extent for magnified samples. Add the previous display origin minus the current origin in pixels before normalizing. A moving crop is already included in child projection history. Applying another camera correction would double count it.

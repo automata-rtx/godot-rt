@@ -1,8 +1,49 @@
-# GodotRT • 4.8 integration
+# GodotRT 4.8 • Game project guide
 
-Use this guide only with the 4.8 integration build. Its current fork features are listed below. Read just the linked guide for the effect being changed. Keep the `features` folder with this file if copying to a project.
+For **integration/4.8** on Godot 4.8 stable. Copy this file alone into a project. Point the project's agent instructions here for rendering, level loading, graphics menus, materials, cameras and exports. Read only the relevant section. For implementation details, open just the matching file in the engine repo’s `GodotForkDocs/features/` folder. No companion files are required here.
 
-- [Visibility bitmask ambient occlusion (VBAO)](features/ambient-occlusion.md) adds contact shading from visible surfaces. Enable SSAO on the Environment and select Ground Truth.
-- [Screen-space contact shadows](features/screen-space-shadows.md) add fine directional-light shadows. Use the 4.8 contact shadow settings and the per-light controls.
+## Before changing a project
 
-Both use Forward+. Test them separately before combining them to judge darkness. They share depth and normals, with independent outputs. Neither requires hardware ray tracing. AMD GI, RT shadows and HybridPiP are still outside this build. Keep projects that depend on those features on the existing fork until their ports are ready.
+- Use matching fork editor and export templates. Check the running build, including the exported game. The version number alone cannot distinguish stock Godot, the older development fork and individual feature builds.
+- Target **Forward+**. Use Vulkan for hardware ray tracing and DLSS. Keep ordinary lighting, shadow maps and single-view camera behavior available on unsupported configurations. A saved project key does not prove the renderer implements it.
+- For scripts shared with older engines, check `RenderingServer.has_method(&"method_name")` and invoke optional APIs with `RenderingServer.call(...)`. Guard fork-only properties and enums too. A missing symbol can fail at parse time even behind a conditional.
+- In Project Settings use **General** with **Advanced Settings** visible. The old Advanced Fork Options panel and old `screen_space_shadows/` keys do not apply here. Treat `ProjectSettings.set_setting()` overrides as process-wide. Save prior values, restore them on release and keep player preferences in game-owned storage. A shared Environment resource affects every camera using it.
+
+## Lighting and material choices
+
+| Goal | What to set | Watch for |
+| --- | --- | --- |
+| Ray-traced direct shadows | Set `rendering/lights_and_shadows/raytraced_shadows/enabled` **before startup** and restart. Enable `shadow_enabled` on eligible omni/spot lights. Also set `directional/enabled` under the same prefix for the sun. | This master also gives AMD GI access to mesh data. Requires hardware ray queries and buffer device addresses. Enable `Light3D.shadow_map_enabled` where transparent receivers or local volumetric fog need maps. |
+| Indirect lighting and reflections | With the same startup switch on, set `rendering/global_illumination/amd_gi/enabled` live. Use a perspective camera, single view, Environment, MSAA off, SDFGI and SSIL off, no visible VoxelGI. | Supported hardware and ready pipelines are required. AMD reflections suppress native SSR when ready. Negative lights affect direct lighting only. Moving bounce lighting can lag. |
+| Contact darkening (VBAO) | Enable SSAO on the active Environment, choose Ground Truth and leave Visibility Bitmask on. | Environment method 2 forces Ground Truth. Method 0 follows `rendering/environment/ssao/method` where **1** selects it. Orthographic and multiview use ordinary SSAO. Compare with GI alone before adding darkness. |
+| Fine directional contacts | Enable `rendering/lights_and_shadows/contact_shadow/enabled`, light shadows and `shadow_contact_shadows_allow`. | Only visible depth participates. `restrict_casters` targets objects outside ordinary shadow casting. MSAA, visible VoxelGI or multiview can remove that restriction. Test motion with the actual internal resolution. |
+
+**Geometry rules.** `cast_shadow` off removes an instance from RT shadow collection. `GI_MODE_DISABLED` excludes it from GI transport, though visible pixels can receive GI. Static and dynamic GI modes can both move. Use layers 1–8 for precise RT shadow filtering. RT shadow rays treat admitted triangles as opaque, including texture cutouts. Use real geometry for important silhouettes. Mesh deformation in a vertex shader can disagree with both ray paths. Prefer CPU-managed 3D MultiMesh for GI. GPU-indirect MultiMesh, overlays, lightmaps, raster derivatives and complex multipass shaders can exclude surfaces from transport. Test moving and offscreen casters separately. For soft shadows retain the default denoiser. Setting `denoiser/temporal_frames` to 1 under the RT prefix leaves spatial filtering only.
+
+## Level loading with AMD GI
+
+1. After adding the level to its world, get the world's `scenario` RID and the drawing viewport's `get_viewport_rid()`. Call `RenderingServer.scenario_set_amd_gi_preparation(scenario, [], true)` while assembling the scene. Coordinate all users of that scenario.
+2. Collect an `Array[RID]` of materials including hidden and likely runtime variants. Keep the resources alive. Submit the same call with that array and **false**. This prepares GI material combinations. Assets and unrelated raster shaders can still load later.
+3. Keep the camera rendering beneath an opaque CanvasLayer. Poll `RenderingServer.viewport_get_amd_gi_preparation_status(view)` until `ready` on fresh `rendered_frame` values. Allow time for lighting to settle. Compilation progress alone does not confirm a successful draw.
+4. Bound the wait. Handle disabled, unavailable, failed, empty and cancelled results without trapping the player. Release holds on every exit and clear staging with `(scenario, [], false)` on unload. New shader combinations can temporarily restore native lighting.
+
+## Upscaling, UI and frame generation
+
+- Windows x64 Vulkan on supported RTX hardware needs the matching signed Streamline runtime DLLs alongside **each** executable or in `rendering/streamline/binary_path`. Include `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll`. For frame generation include `sl.reflex.dll`, `sl.pcl.dll`, `sl.dlss_g.dll` and `nvngx_dlssg.dll`. Enable `rendering/streamline/enabled` and restart. Set `scaling_3d_mode` to `Viewport.SCALING_3D_MODE_DLSS` and `scaling_3d_scale` of 1.0 for DLAA, about 0.667 for Quality or 0.5 for Performance. Avoid stacking TAA. Forward+ can fall back to FSR 2.
+- Check `RenderingServer.viewport_get_effective_scaling_3d_mode(view)` after drawing. `viewport_get_upscaler_status(view)` reports the ordinary viewport's DLSS mode/preset when available. Use continuous updates for temporal SubViewports. One-shot captures use a spatial fallback.
+- `rendering/streamline/frame_generation` is a live request for supported RTX 40-series or newer hardware with Reflex. Use a standalone game, one opaque SDR 3D view presented directly at 1:1 on the main window. The editor, offscreen views, XR, split views and scaled blits do not qualify. Pausing the tree suspends interpolation. Verify displayed frames separately from game FPS.
+- Draw HUD once with ordinary alpha-blended Control/CanvasLayer elements. Leave `rendering/streamline/hud_mask` on for UI and scoped edge protection. Custom blending and screen-alpha reads can interfere. The separate `reactive_mask` concerns 3D transparency.
+
+## HybridPiP for a magnified camera region
+
+Use one logical camera. Check for `viewport_prepare_resident_hybrid_pip`. In the combined build, wait for AMD GI readiness first. Keep ordinary FOV zoom available. Visible screen/depth/normal readers, custom projection writes (including `use_fov_override`), camera depth of field, auto-exposure, volumetric fog, custom compositor callbacks and GI debug views can force fallback.
+
+- **Configure once.** Use the main viewport RID. Get final `viewport_size` from `viewport_get_hybrid_pip_status(view)`. Define an integer-aligned source rectangle and 3–16 ordered convex opening vertices in output pixels, then normalize X and Y separately. Recompute after resize. Keep crop dimensions stable during movement.
+- **Example.** For a 360-pixel square at 3×, under `rendering/hybrid_pip/` set `native_aa=5`, `native_resolve_scale=3.0`, `native_scale=1.0/3.0`, `magnify_aperture=true`, `lens_only=true`, `background_reconstruction=2`, `background_fxaa=false`, `native_fsr1=false`. This requests 1080² reconstruction. The actual input can be clamped. Preserve the player's ordinary viewport scaling.
+- **Prepare.** Call `viewport_set_hybrid_pip_region(view, rect, aperture)`, then `viewport_prepare_resident_hybrid_pip(view, Vector2i.ZERO)`. Warm with `viewport_set_hybrid_pip_active(view, true)` behind a loading cover. Wait with a timeout for `resident_state` to become `active` or `fallback`, then set active false. Only change presentation on confirmed activation.
+- **Track.** Use `viewport_set_hybrid_pip_optic_pose(view, rect, aperture, source_offset, eye_box)` for a moving aperture. Add the offset in normalized viewport units to the opening center to get the sampling axis. Eye-box XY offsets the clear disk in lens radii, Z sets its radius and zero disables shading. The plain region setter clears that pose. For an exact mask submit local glass and housing triangles through `viewport_set_hybrid_pip_mask_geometry` and update `viewport_set_hybrid_pip_mask_transform` with the local-to-camera transform. Keep the full opening within the reconstructed footprint. The game owns the reticle and fallback. For a square crop with origin C, center of glass G, sampling axis A and magnification Z, map an output point P to `C + (P − C) × Z − round((A − C) × Z − (G − C))` in output pixels.
+- **Switch.** Toggle only active during repeated use. On final release set active false, call `viewport_set_hybrid_pip_enabled(view, false)` and restore owned overrides. Ordinary cameras need no regional preparation. Check `native_input_size`, `native_target_size`, `geometry_mask` and `frame_generation_optic_overlay` when diagnosing edges. The overlay extends hidden image data under the housing. Fast motion can still distort edges.
+
+## When something looks wrong
+
+Check the actual build, active camera, Environment, renderer, restart switches and effective sizes first. Compare one effect at a time, both still and moving. For GI omissions enable `rendering/global_illumination/amd_gi/debug/exclusion_reports` briefly and poll `viewport_get_amd_gi_diagnostics(view)` sparingly. Restore debug settings. Headless tests cannot establish rendered quality, GPU cost or frame delivery.

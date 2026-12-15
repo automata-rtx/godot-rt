@@ -19,12 +19,14 @@ Select **DLSS** as the viewport's 3D scaling mode (`Viewport.SCALING_3D_MODE_DLS
 
 For DLSS or FSR 2 on a SubViewport, choose a continuous update mode such as **When Visible** or **Always**. Disabling updates pauses the view without changing its scaling mode. **Once** uses bilinear scaling for a single capture. Returning to continuous updates restores the requested upscaler when available. Check `RenderingServer.viewport_get_effective_scaling_3d_mode(viewport_rid)` after drawing.
 
+Use `RenderingServer.viewport_get_upscaler_status(viewport_rid)` for the DLSS mode and preset text when available. It can be empty before a successful resolve or when another upscaler is active. Never parse this display string to drive gameplay. The effective mode describes the configured viewport. Regional builds report their child input and target sizes through HybridPiP status instead. Avoid separate viewport TAA with DLSS or FSR 2.
+
 ## Live settings under rendering/streamline
 
 - `frame_generation` defaults off. Use a standalone game with one opaque SDR 3D view directly presented to the main window. A 1:1 rectangle is supported. The editor can upscale its 3D view but cannot generate frames. Offscreen SubViewports, XR, split views, HDR output and scaled window blits do not qualify.
 - `hud_mask` defaults on. Standard CanvasLayer and Control UI need no manual masks. The renderer passes a clean scene before UI and requests separate HUD interpolation where it can extract coverage. If custom UI blending or screen-alpha reads look wrong, disable this setting to keep just the clean scene. World-space UI remains part of the scene.
 - `reactive_mask` defaults off. This experimental transparency hint applies to 3D upscaling independently of the HUD.
 
-With [HybridPiP](hybrid-pip.md), FG uses one final image and a combined depth and motion pair. This path is experimental. Check the lens edge in motion before shipping.
+With [HybridPiP](hybrid-pip.md), FG uses one final image and combined depth and motion. Leave HUD masking on for geometry-masked lens-only views. A compatible direct SDR pass can then extend hidden color and guides beneath the housing. Disabling HUD masking also disables this protection. Eye relief stays on the visible image. Check both sides of the rim in motion.
 
 A paused SceneTree suspends FG. For loading screens that keep simulating beneath a menu, temporarily set `rendering/streamline/frame_generation` to false and restore the previous value afterward. Use a display-side frame counter to check interpolation. The game's simulation FPS alone cannot verify it.

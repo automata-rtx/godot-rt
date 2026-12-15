@@ -10,9 +10,13 @@ Based on upstream Godot 4.8 stable. Preserve these contracts when integrating wi
 
 ## Viewport lifecycle
 
+Keep `viewport_get_effective_scaling_3d_mode` separate from the optional DLSS description. In `RendererSceneRenderRD::debug_get_upscaler_status`, check the current mode and claimed handle before reading the preset. A handle retained for FG or a previous view can survive an upscaler switch. Verify that the description clears when switching to FSR 2 and returns only after a DLSS resolve.
+
 In `RendererViewport`, keep the last drawable configuration across `UPDATE_DISABLED`, including on main-window exit. Reset temporal history on frame gaps in `_draw_3d`. Only `UPDATE_ONCE` requires a spatial fallback. Preserve this choice through automatic disable so repeated captures avoid rebuilding buffers. Verify continuous → disabled → continuous and continuous → once → once → continuous with DLSS and FSR 2. Expect a single warning for the one-shot draws and none for shutdown.
 
 ## Hardware checks before release
+
+For [HybridPiP](hybrid-pip.md), the private RGBA8 HUD-less copy must permit storage writes. Keep its allocation stable across ADS. Resolve the optional optic overlay in the UI mask pass before tagging the copy. Never alter the actual backbuffer. Reset history on overlay transitions and skip interpolation if extended guides lack the matching UI pass. Check HUD-off fallback and ordinary viewport rendering independently.
 
 Compare native, DLAA and DLSS Performance with FG off and on. Check motion without temporal AA, camera switches, scrolling text, translucent panels and a moving reticle over a panning background. Toggle the HUD mask and verify UI coverage in a GPU capture. Test a window subrectangle, resize, minimize, pause, resume, menu-only rendering, missing plugins and repeated exit. Check editor popups separately. Confirm actual generated frames with a presentation counter and NVIDIA diagnostics.
 

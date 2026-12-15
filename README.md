@@ -1,5 +1,7 @@
 # Godot Engine
 
+**GodotRT • 4.8 integration** — [Single-file guide for game projects](GodotForkDocs/FORK_GUIDE.md) · [Feature guides](GodotForkDocs/README.md) · [Engine porting map](docs/PORTING.md)
+
 <p align="center">
   <a href="https://godotengine.org">
     <img src="misc/logo/logo_outlined.svg" width="400" alt="Godot Engine logo">

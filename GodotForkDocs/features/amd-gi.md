@@ -1,6 +1,6 @@
 # AMD GI setup and runtime controls • 4.8
 
-This branch uses the [shared RT core](shared-raytracing.md) with native Godot shadow maps. The startup setting retains its existing name. The separate RT shadow pass is optional when combining branches.
+The [shared RT core](shared-raytracing.md) supplies mesh access. The standalone AMD GI branch retains native shadow maps. The combined 4.8 build includes RT shadows too. Its local lights can switch to traced shadows when you enable the shared startup setting. Test transparent surfaces separately.
 
 AMD GI supplies diffuse indirect lighting and glossy reflections without baking,
 authored probes, or special UV layouts. This fork adapts AMD Capsaicin GI 1.2 to

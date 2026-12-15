@@ -1,8 +1,8 @@
 # AMD GI implementation and rebuild contracts
 
-The AMD GI 4.8 branch starts at shared core `84e288f24d`, based on Godot 4.8 stable `6b1d9928da`. Read [shared geometry](shared-raytracing.md), [native material integration](rt-materials.md) and [preparation](amd-gi-preparation.md) for their respective ownership rules. See [setup and defaults](../../GodotForkDocs/features/amd-gi.md) for project configuration.
+The AMD GI 4.8 branch includes the shared RT core through the startup fix `1ace1e1a8f`, based on Godot 4.8 stable `6b1d9928da`. Read [shared geometry](shared-raytracing.md), [native material integration](rt-materials.md) and [preparation](amd-gi-preparation.md) for their respective ownership rules. See [setup and defaults](../../GodotForkDocs/features/amd-gi.md) for project configuration.
 
-This branch runs GI with stock shadows. Integrate its RTShadowClient sibling from the same core. Keep one mesh cache, one update scope, and separate TLAS objects. Both consumers use `RaytracingGeometry::ray_query_hit_range()` for query-only instances. The optional regional batch implementation remains available to a later HybridPiP port. The viewport and regional scheduler are separate features.
+The standalone GI branch uses native shadows. The combined build integrates its RT shadow sibling and HybridPiP. Keep one mesh cache, one update scope and separate TLAS objects. Both consumers use `RaytracingGeometry::ray_query_hit_range()` for query-only instances. Regional rendering requires the stricter `AMDGI::is_regional_supported()` limits and a prepared GI material set. Preserve the shared batch and the per-region histories when integrating the scheduler.
 
 ## Baseline and responsibility split
 
@@ -280,6 +280,8 @@ Read [material preparation, loading and cache reuse](amd-gi-preparation.md) for 
    internal resolution, options, frame range, and source revision.
 
 ## Combining the 4.8 branches
+
+The regional gate adds minima of 41 storage buffers and 32 textures per stage and per uniform set, plus 34 samplers per stage and 32 per set. A working ordinary view alone cannot establish regional support.
 
 - In Forward+, keep both client overrides on the same renderer. Call both pre-opaque helpers after their depth inputs are available. Preserve GI retirement when shadows stay on and shadow fallback when GI stays on. Preserve `LightStorage` shadow slots and the separate GI feedback light list. Do not change native light-record strides.
 - Carry both scene-data flags through the C++ and GLSL definitions and uploads. Bit 9 marks the alpha pass for RT shadows and bit 10 selects triangle material capture. In the separate screen-effects flags, bit 5 marks GI reflections and bit 6 controls enhanced contact fading.

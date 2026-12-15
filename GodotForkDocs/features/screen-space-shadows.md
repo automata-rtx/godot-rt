@@ -1,10 +1,10 @@
 # Screen-space contact shadows • 4.8
 
-For the 4.8 enhanced Forward+ build. The standalone branch includes standard Godot lighting and this effect. It does not include RT shadows, AMD GI or HybridPiP.
+This effect extends Godot 4.8 Forward+ directional contact shadows. The standalone branch has no RT dependency. In the combined build contacts can complement a traced sun, including one without a supplementary shadow map. Check contact-only and combined results before increasing hardness.
 
 ## Quick setup
 
-In Project Settings, open **Rendering → Lights and Shadows → Contact Shadow**. Show advanced settings if needed. Enable the effect, then enable **Shadow** and **Contact Shadows → Allow** on the desired DirectionalLight3D. Multiple suns can contribute. Each costs a separate pass per view. Omni and spot lights are unsupported.
+In Project Settings, open **Rendering → Lights and Shadows → Contact Shadow**. Show advanced settings if needed. Enable the effect, then enable **Shadow** and **Contact Shadows → Allow** (`shadow_contact_shadows_allow`) on the desired DirectionalLight3D. Multiple suns can contribute. Each costs a separate pass per view. Omni and spot lights are unsupported.
 
 Only visible depth can block the light. Expect missing shadows when a blocker goes off screen or behind another object. Ordinary shadow maps still handle distance and offscreen geometry. Contact shadows darken direct sunlight. They do not change indirect lighting.
 
