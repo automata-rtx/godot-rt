@@ -3519,6 +3519,7 @@
 		<member name="rendering/streamline/hud_mask" type="bool" setter="" getter="" default="true">
 			When [member rendering/streamline/frame_generation] is active, requests separate interpolation of the scene and standard alpha-blended canvas UI. Captures current UI coverage each frame on compatible opaque SDR targets. Costs a single-channel texture and an extra pass.
 			Turn this off if custom blending or shaders that read screen alpha cause artifacts. The pre-UI scene copy is still supplied. This is independent of [member rendering/streamline/reactive_mask], which affects transparent 3D surfaces during upscaling.
+			For compatible HybridPiP lens-only views this also enables hidden image continuation under the submitted housing. Turning it off keeps the ordinary combined depth and motion path. See [method RenderingServer.viewport_get_hybrid_pip_status].
 		</member>
 		<member name="rendering/streamline/project_id" type="String" setter="" getter="" default="&quot;&quot;">
 			GUID issued by NVIDIA for this application. Leaving this empty falls back to a GUID built into the engine rather than to no identity at all, because NGX disables itself when it is given neither an NVIDIA-issued application ID nor a project GUID. Setting your own is what selects the per-title tuning NVIDIA ships over the air.

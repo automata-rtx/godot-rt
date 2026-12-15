@@ -4165,7 +4165,7 @@
 			<return type="int" enum="RenderingServer.ViewportScaling3DMode" />
 			<param index="0" name="viewport" type="RID" />
 			<description>
-				Returns the 3D scaling mode the renderer actually used for [param viewport], which is not necessarily the one it was asked for: an upscaler that is unavailable on the current renderer, driver or hardware silently falls back to another one. For example, a viewport set to [constant VIEWPORT_SCALING_3D_MODE_DLSS] reports [constant VIEWPORT_SCALING_3D_MODE_FSR2] wherever DLSS cannot run.
+				Returns the effective 3D scaling mode configured for [param viewport]. Forward+ can fall back from unavailable DLSS to FSR 2. A one-shot viewport update can instead require spatial scaling. Query after the viewport draws. See also [method viewport_get_upscaler_status].
 			</description>
 		</method>
 		<method name="viewport_get_hybrid_pip_status" qualifiers="const">
@@ -4173,6 +4173,7 @@
 			<param index="0" name="viewport" type="RID" />
 			<description>
 				Returns the experimental HybridPiP preparation and rendering state. Check [code]ready[/code] and [code]active[/code] rather than assuming an activation request took effect. Unsupported configurations render uniformly and report a [code]reason[/code]. Use [code]viewport_size[/code] for layout in final output pixels, including before first use and during hip-fire upscaling. [code]enabled[/code] and [code]requested_active[/code] report the request. When prepared, the dictionary also reports [code]output_size[/code], [code]background_size[/code], [code]native_size[/code], [code]native_rect[/code], [code]region_count[/code], [code]preparation_generation[/code], [code]rendered_frame[/code], [code]native_input_size[/code], [code]native_target_size[/code], [code]background_input_size[/code] and [code]gi_frame[/code]. Input sizes reflect the installed upscaler's supported dimensions. Builds without AMD GI report [code]-1[/code] for the GI frame. Resident preparation also reports [code]resident_state[/code]: [code]idle[/code], [code]warming[/code], [code]active[/code], or [code]fallback[/code]. A failed resident attempt returns to the ordinary viewport on the next draw. Release/re-aim or reprepare to retry. Diagnostic reason strings are not a stable scripting interface.
+				[code]geometry_mask[/code] reports use of the submitted mesh, [code]mask_rect[/code] its output-pixel bounds and [code]lens_only[/code] the magnified path. In Streamline builds, a nonzero [code]frame_generation_guide_size[/code] indicates prepared depth and motion. [code]frame_generation_optic_overlay[/code] indicates preparation of extra color and guides beneath the housing on compatible views with HUD masking. These values do not confirm presentation of an interpolated frame. Optional fields can be absent while inactive.
 			</description>
 		</method>
 		<method name="viewport_get_internal_size" qualifiers="const">
@@ -5544,7 +5545,7 @@
 		</constant>
 		<constant name="VIEWPORT_SCALING_3D_MODE_DLSS" value="6" enum="ViewportScaling3DMode">
 			Use NVIDIA DLSS super resolution for the viewport's 3D buffer. The amount of scaling can be set using [member Viewport.scaling_3d_scale], which also picks the DLSS quality preset closest to that scale. Values greater than [code]1.0[/code] are not supported and bilinear downsampling will be used instead. A value of [code]1.0[/code] uses DLAA, which is DLSS at native resolution as an anti-aliasing solution.
-			[b]Note:[/b] Requires the Forward+ renderer on Vulkan, an NVIDIA RTX GPU, and the NVIDIA Streamline runtime. Falls back to [constant VIEWPORT_SCALING_3D_MODE_FSR2] wherever any of that is missing.
+			[b]Note:[/b] Requires the Forward+ renderer on Vulkan, an NVIDIA RTX GPU, and the NVIDIA Streamline runtime. On Windows x64, a continuously updated Forward+ viewport falls back to [constant VIEWPORT_SCALING_3D_MODE_FSR2] when DLSS is unavailable. A one-shot [SubViewport] update uses bilinear scaling. Check [method RenderingServer.viewport_get_effective_scaling_3d_mode] after drawing.
 		</constant>
 		<constant name="VIEWPORT_SCALING_3D_MODE_MAX" value="7" enum="ViewportScaling3DMode">
 			Represents the size of the [enum ViewportScaling3DMode] enum.

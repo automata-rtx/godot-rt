@@ -78,6 +78,8 @@ Use the main viewport RID and these `RenderingServer` methods:
 | --- | --- |
 | `viewport_set_hybrid_pip_region(viewport, rectangle, aperture)` | Supply a normalized source rectangle plus 3–16 ordered output-space vertices around the clear lens opening |
 | `viewport_set_hybrid_pip_optic_pose(viewport, rectangle, aperture, source_offset, eye_box)` | Update the crop, projected opening, scene sampling axis and clear disk together. Check for this method separately on older resident builds. |
+| `viewport_set_hybrid_pip_mask_geometry(viewport, lens, housing)` | Supply local-space triangle arrays on geometry changes. Clear both to restore polygon coverage. |
+| `viewport_set_hybrid_pip_mask_transform(viewport, mask_to_view)` | Send the local-to-camera transform for the current pose, using the same basis as both triangle arrays. |
 | `viewport_prepare_hybrid_pip(viewport, capacity)` | Enable and prepare a fixed native crop allocation, in output pixels; call behind a loading cover |
 | `viewport_prepare_resident_hybrid_pip(viewport, capacity)` | Keep a separate native compositor parent so hip-fire can use full-view DLSS and its own AA. Activate once behind the loading screen to warm both regional upscalers. Ordinary ADS toggles retain both sets of buffers and draw only the selected path. |
 | `viewport_get_hybrid_pip_status(viewport)` | Check `ready`, actual `active`, and fallback `reason`; also reports dimensions and frame counters |
@@ -116,6 +118,8 @@ On Windows Vulkan, a nonzero `frame_generation_guide_size` in the status means t
 
 For magnified, lens-only optics, submit both glass and solid housing triangles and keep `rendering/streamline/hud_mask` enabled (default). On compatible SDR targets, `frame_generation_optic_overlay` reports whether the renderer prepared hidden image data under the housing to reduce rim distortion. Eye relief and sway still work. Polygon-only optics and views without HUD capture retain the ordinary combined guides. Very fast pans can still bend details near the rim.
 
+Use `status.get("frame_generation_optic_overlay", false)` because inactive and unsupported views can omit the field. A true value means the renderer prepared the inputs. Frame delivery still depends on presentation. Keep ordinary aiming available if regional rendering declines. Never disable all frame generation just because this optional flag is false.
+
 Resident requests report `resident_state` as `idle`, `warming`, `active` or `fallback`. A known incompatibility, failed regional DLSS submission or five seconds of unconfirmed warm-up latches fallback. The next eligible camera draw uses the ordinary viewport and player upscaler. The detecting frame can already be recorded. The game owns weapon visibility and ordinary FOV ADS. Stop a loading warm-up on either active or fallback. Each requested DLSS region must successfully submit before the attempt reports active. This is a driver submission result, not a GPU completion fence.
 
 Release and re-aim, prepare a changed profile, or change the camera/scenario or viewport configuration to retry. Moving the aperture or resending the same active request keeps the existing decision. Legacy preparation still uses the uniform parent on decline. Older resident builds without `resident_state` need a game-side bounded wait and explicit deactivation. Current fallbacks include custom
@@ -125,7 +129,7 @@ custom sky FOV, volumetric fog, SDFGI/VoxelGI/SSIL, SSR when not replaced by GI
 reflections, external depth, debug rendering, orthographic/multiview cameras,
 reflection probes and partial render regions. KEEP/CANVAS/CAMERA_FEED environment
 backgrounds also use uniform rendering. Ordinary fog, sky, fixed exposure,
-VBAO/contact shadows and the fork's RT shadows have regional adapters.
+and native contact shadows can be used. The combined build adds VBAO and RT lighting adapters.
 
 A visible material with `BaseMaterial3D.use_fov_override` writes the projection matrix. For a separate hip-fire weapon FOV, use the ordinary material variant before scoped warm-up or activation. Equal FOV values still trigger the shader compatibility check. Independent weapon-FOV reconstruction for GI and RT shadows is outside the current renderer contract.
 
