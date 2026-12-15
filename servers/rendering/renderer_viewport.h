@@ -50,6 +50,11 @@ public:
 		bool use_xr = false;
 
 		Size2i internal_size;
+		// What the renderer settled on after the fallbacks above it, which is not necessarily
+		// what the viewport asked for: a DLSS request lands on FSR 2 wherever DLSS is
+		// unavailable, MetalFX on FSR, and so on. Debug overlays need the answer rather than the
+		// request.
+		RSE::ViewportScaling3DMode effective_scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 		Size2i size;
 		uint32_t view_count;
 		RID camera;
@@ -63,6 +68,11 @@ public:
 		bool fsr_enabled = false;
 		uint32_t jitter_phase_count = 0;
 		RSE::ViewportUpdateMode update_mode = RSE::VIEWPORT_UPDATE_WHEN_VISIBLE;
+		// What the caller last asked for. `update_mode` stops describing the viewport the moment
+		// it has drawn once, because the draw overwrites it with UPDATE_DISABLED, so nothing
+		// durable can be decided from it.
+		RSE::ViewportUpdateMode requested_update_mode = RSE::VIEWPORT_UPDATE_WHEN_VISIBLE;
+		bool warned_no_frame_history = false;
 		RID render_target;
 		RID render_target_texture;
 		Ref<RenderSceneBuffers> render_buffers;
@@ -76,6 +86,7 @@ public:
 
 		RendererSceneRender::CameraData prev_camera_data;
 		uint64_t prev_camera_data_frame = 0;
+		bool camera_changed = true;
 
 		bool use_occlusion_culling = false;
 		bool occlusion_buffer_dirty = false;
@@ -201,9 +212,20 @@ public:
 	int total_draw_calls_used = 0;
 
 	int num_viewports_with_motion_vectors = 0;
+	RID frame_generation_target;
+	bool extra_motion_view = false;
+	bool reset_temporal_history = false;
 
 private:
 	Vector<Viewport *> _sort_active_viewports();
+
+public:
+	// Only one unscaled view of one game window can own the presentation hook.
+	void prepare_frame_generation(bool p_enabled);
+	bool is_frame_generation_target(RID p_target) const { return p_target.is_valid() && p_target == frame_generation_target; }
+	bool needs_temporal_reset() const { return reset_temporal_history; }
+
+private:
 	void _viewport_set_size(Viewport *p_viewport, int p_width, int p_height, uint32_t p_view_count);
 	bool _viewport_requires_motion_vectors(Viewport *p_viewport);
 	void _viewport_set_force_motion_vectors(Viewport *p_viewport, bool p_force_motion_vectors);
@@ -290,6 +312,10 @@ public:
 	virtual void viewport_set_debug_draw(RID p_viewport, RSE::ViewportDebugDraw p_draw);
 
 	void viewport_set_measure_render_time(RID p_viewport, bool p_enable);
+	Size2i viewport_get_internal_size(RID p_viewport) const;
+	RSE::ViewportScaling3DMode viewport_get_effective_scaling_3d_mode(RID p_viewport) const;
+	String viewport_get_upscaler_status(RID p_viewport) const;
+
 	float viewport_get_measured_render_time_cpu(RID p_viewport) const;
 	float viewport_get_measured_render_time_gpu(RID p_viewport) const;
 

@@ -30,8 +30,11 @@
 
 #include "renderer_scene_render_rd.h"
 
+#include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/image.h"
+#include "core/os/os.h"
+#include "servers/rendering/renderer_rd/effects/dlss.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/decal_data_inc.glsl.gen.h"
@@ -39,8 +42,10 @@
 #include "servers/rendering/renderer_rd/shaders/scene_data_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/rendering_server_enums.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/shader_include_db.h"
 #include "servers/rendering/storage/camera_attributes_storage.h"
 
@@ -470,7 +475,7 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	bool can_use_storage = _render_buffers_can_be_storage();
 
 	RSE::ViewportScaling3DMode scale_mode = rb->get_scaling_3d_mode();
-	bool use_upscaled_texture = rb->has_upscaled_texture() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
+	bool use_upscaled_texture = rb->has_upscaled_texture() && (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS);
 	SpatialUpscaler *spatial_upscaler = nullptr;
 	if (can_use_effects) {
 		if (scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) {
@@ -808,6 +813,13 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		}
 
 		if (can_use_storage) {
+#ifdef STREAMLINE_ENABLED
+			// Only use spare alpha on an opaque, directly tone-mapped SDR window.
+			// Ordinary canvas blending will accumulate source-over UI coverage over zero.
+			capture_ui_alpha = frame_generation_requested && !using_hdr && !using_scaling_pass && !use_smaa && !dest_is_msaa_2d &&
+					bool(GLOBAL_GET("rendering/streamline/hud_mask"));
+			tonemap.clear_ui_alpha = capture_ui_alpha;
+#endif
 			tone_mapper->tonemapper(color_texture, dest_fb, tonemap);
 		} else {
 			tone_mapper->tonemapper_mobile(color_texture, dest_fb, tonemap);
@@ -1509,8 +1521,86 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	}
 
 	//calls _pre_opaque_render between depth pre-pass and opaque pass
+#ifdef STREAMLINE_ENABLED
+	capture_ui_alpha = false;
+	frame_generation_requested = dlss_effect && p_reflection_probe.is_null() && rb.is_valid() &&
+			RSG::viewport->is_frame_generation_target(rb->get_render_target());
+#endif
 	_render_scene(&render_data, clear_color);
+
+#ifdef STREAMLINE_ENABLED
+	_process_frame_generation(rb, &scene_data, p_reflection_probe);
+#endif
 }
+
+#ifdef STREAMLINE_ENABLED
+void RendererSceneRenderRD::_process_frame_generation(const Ref<RenderSceneBuffersRD> &p_render_buffers, const RenderSceneDataRD *p_scene_data, RID p_reflection_probe) {
+	StreamlineVK *streamline = StreamlineVK::get_singleton();
+	if (streamline == nullptr) {
+		// The singleton is null whenever StreamlineVK::initialize() did not run or
+		// bailed, which covers both common cases -- rendering/streamline/enabled
+		// off, and a non-Vulkan rendering driver, since initialize() is only
+		// reached from the Vulkan context driver. Read the setting FIRST, so that a
+		// user who turned frame generation on hears why it is doing nothing instead
+		// of nothing at all. The scaling path already reports this properly; this
+		// one returned in silence.
+		if (GLOBAL_GET_CACHED(bool, "rendering/streamline/frame_generation")) {
+			if (OS::get_singleton()->get_current_rendering_driver_name() != "vulkan") {
+				WARN_PRINT_ONCE(vformat("DLSS frame generation needs the Vulkan rendering driver, but this process is using '%s'. Set rendering/rendering_device/driver.windows to \"vulkan\" and restart.", OS::get_singleton()->get_current_rendering_driver_name()));
+			} else {
+				WARN_PRINT_ONCE(vformat("DLSS frame generation is unavailable because %s.", StreamlineVK::get_unavailability_reason()));
+			}
+		}
+		return;
+	}
+	// Per-viewport rather than user error, so no message.
+	if (p_render_buffers.is_null() || p_reflection_probe.is_valid()) {
+		return;
+	}
+
+	const RID render_target = p_render_buffers->get_render_target();
+
+	if (!frame_generation_requested || !p_render_buffers->has_velocity_buffer(false)) {
+		return;
+	}
+
+	RendererRD::DLSSFrameGeneration::Parameters params;
+	params.viewport = p_render_buffers->get_streamline_viewport(0);
+	params.render_target = render_target;
+	params.capture_ui_alpha = capture_ui_alpha;
+	params.reset_accumulation = RSG::viewport->needs_temporal_reset();
+	params.output_size = p_render_buffers->get_target_size();
+	params.internal_size = p_render_buffers->get_internal_size();
+	params.hudless_source = RendererRD::TextureStorage::get_singleton()->render_target_get_rd_texture(render_target);
+	params.depth = p_render_buffers->get_depth_texture(0);
+	params.velocity = p_render_buffers->get_velocity_buffer(false, 0);
+
+	const real_t fov = p_scene_data->cam_projection.get_fov();
+	const real_t aspect = p_scene_data->cam_projection.get_aspect();
+	params.z_near = p_scene_data->z_near;
+	params.z_far = p_scene_data->z_far;
+	params.fov_y = float(p_scene_data->cam_projection.get_fovy(fov, 1.0 / aspect));
+	params.aspect = float(aspect);
+	params.jitter = p_scene_data->taa_jitter * Vector2(p_render_buffers->get_internal_size()) * 0.5f;
+	params.orthographic = p_scene_data->cam_orthogonal;
+
+	Projection correction;
+	correction.set_depth_correction(true, true, false);
+	params.view_to_clip = correction * p_scene_data->cam_projection;
+	params.clip_to_view = params.view_to_clip.inverse();
+	params.clip_to_prev_clip = (correction * p_scene_data->prev_cam_projection) * p_scene_data->prev_cam_transform.affine_inverse() * p_scene_data->cam_transform * params.clip_to_view;
+	params.prev_clip_to_clip = params.clip_to_prev_clip.inverse();
+	params.camera_transform = p_scene_data->cam_transform;
+
+	frame_generation.capture(params);
+}
+
+void RendererSceneRenderRD::present_frame_generation(RID p_target, const Rect2i &p_rect, const Size2i &p_screen_size) {
+	if (dlss_effect) {
+		frame_generation.present(*dlss_effect, p_target, p_rect, p_screen_size);
+	}
+}
+#endif
 
 void RendererSceneRenderRD::render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) {
 	_render_material(p_cam_transform, p_cam_projection, p_cam_orthogonal, p_instances, p_framebuffer, p_region, 1.0);
@@ -1556,6 +1646,28 @@ bool RendererSceneRenderRD::free(RID p_rid) {
 	}
 
 	return true;
+}
+
+String RendererSceneRenderRD::debug_get_upscaler_status(const Ref<RenderSceneBuffers> &p_render_buffers) const {
+#ifdef STREAMLINE_ENABLED
+	const Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+	StreamlineVK *streamline = StreamlineVK::get_singleton();
+	if (rb.is_null() || streamline == nullptr || !rb->has_streamline_viewport()) {
+		return String();
+	}
+	// View 0: a debug overlay reports the one the reader is looking at, and the editor is never
+	// stereo anyway.
+	const uint32_t viewport = rb->get_claimed_streamline_viewport(0);
+	const String mode = streamline->super_resolution_mode_name(viewport);
+	if (mode.is_empty()) {
+		// The handle exists because frame generation claimed it; super resolution never ran.
+		return String();
+	}
+	const String preset = streamline->super_resolution_preset_description(viewport);
+	return preset.is_empty() ? mode : vformat("%s, preset %s", mode, preset);
+#else
+	return String();
+#endif
 }
 
 void RendererSceneRenderRD::set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_draw) {

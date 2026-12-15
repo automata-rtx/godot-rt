@@ -36,6 +36,8 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
+// Self-guarding: it defines STREAMLINE_ENABLED and compiles to nothing where the SDK cannot run.
+#include "drivers/vulkan/streamline_vk.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_compositor.h"
@@ -133,6 +135,36 @@ Vector<RendererViewport::Viewport *> RendererViewport::_sort_active_viewports() 
 	return result;
 }
 
+void RendererViewport::prepare_frame_generation(bool p_enabled) {
+	frame_generation_target = RID();
+	extra_motion_view = false;
+	if (!p_enabled) {
+		return;
+	}
+	Viewport *candidate = nullptr;
+	for (Viewport *viewport : active_viewports) {
+		if (viewport->viewport_to_screen == DisplayServerEnums::INVALID_WINDOW_ID) {
+			continue;
+		}
+		if (candidate || viewport->viewport_to_screen != DisplayServerEnums::MAIN_WINDOW_ID) {
+			return;
+		}
+		candidate = viewport;
+	}
+	if (!candidate || !candidate->camera.is_valid() || candidate->disable_3d || candidate->use_xr ||
+			candidate->transparent_bg || candidate->use_hdr_2d || candidate->view_count != 1 ||
+			(candidate->viewport_to_screen_rect != Rect2() && candidate->viewport_to_screen_rect.size != Size2(candidate->size))) {
+		return;
+	}
+	frame_generation_target = candidate->render_target;
+	// Mesh storage, MultiMesh and particles need previous transforms even with no AA.
+	extra_motion_view = !_viewport_requires_motion_vectors(candidate);
+}
+
+static bool _update_mode_has_frame_history(RSE::ViewportUpdateMode p_mode) {
+	return p_mode != RSE::VIEWPORT_UPDATE_ONCE && p_mode != RSE::VIEWPORT_UPDATE_DISABLED;
+}
+
 void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 	if (p_viewport->render_buffers.is_valid()) {
 		if (p_viewport->size.width == 0 || p_viewport->size.height == 0) {
@@ -159,10 +191,61 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				WARN_PRINT_ONCE("MetalFX and FSR upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
+			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 				WARN_PRINT_ONCE("MetalFX temporal and FSR upscaling are not supported in the Mobile renderer. Falling back to bilinear scaling.");
+			}
+
+			bool dlss_available = false;
+#ifdef STREAMLINE_ENABLED
+			dlss_available = StreamlineVK::get_singleton() != nullptr && StreamlineVK::get_singleton()->is_supported(StreamlineVK::FEATURE_DLSS_SUPER_RESOLUTION);
+#endif
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS && !dlss_available) {
+				// FSR 2 is the closest thing the engine can do on its own. Which half of "not
+				// available" failed decides what the user has to do about it, so the message
+				// distinguishes them rather than reporting one unactionable sentence.
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_FSR2;
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
+#ifdef STREAMLINE_ENABLED
+				if (OS::get_singleton()->get_current_rendering_driver_name() != "vulkan") {
+					// Checked first: Streamline is loaded from the Vulkan context driver, so on
+					// any other driver none of it runs and no Streamline setting changes that.
+					// New Windows projects are created on d3d12, which makes this the common case
+					// rather than an exotic one.
+					WARN_PRINT_ONCE(vformat("DLSS needs the Vulkan rendering driver, but this process is using '%s'. Set rendering/rendering_device/driver.windows to \"vulkan\" and restart. Falling back to FSR 2 scaling.", OS::get_singleton()->get_current_rendering_driver_name()));
+				} else {
+					// The reason was recorded during startup rather than printed there: the
+					// editor has no print handler that early, so a message would have reached
+					// only stdout. Reporting it here puts it where it can actually be read.
+					WARN_PRINT_ONCE(vformat("DLSS is unavailable because %s. Falling back to FSR 2 scaling.", StreamlineVK::get_unavailability_reason()));
+				}
+#else
+				WARN_PRINT_ONCE("DLSS needs a Windows build using the Vulkan rendering driver. Falling back to FSR 2 scaling.");
+#endif
+			}
+
+			// A temporal upscaler reconstructs detail by accumulating jittered frames and
+			// reprojecting the previous one. A viewport that draws once and then stops has no
+			// previous frame and never will, so every one of them runs on absent history: the
+			// first frame is all it gets, and it is the frame being read back. That is a
+			// disocclusion everywhere, which shows up as invented pixels along silhouettes.
+			//
+			// Falling back to bilinear rather than to another upscaler, because the ladder's usual
+			// destination -- FSR 2 -- is temporal too and has exactly the same problem.
+			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL &&
+					!_update_mode_has_frame_history(p_viewport->requested_update_mode)) {
+				// WARN_PRINT_ONCE suppresses by call site, so with several bake viewports it would
+				// name whichever RID reached here first and demote the rest in silence. Dedupe on
+				// the viewport instead.
+				if (!p_viewport->warned_no_frame_history) {
+					p_viewport->warned_no_frame_history = true;
+					WARN_PRINT(vformat("Temporal 3D scaling needs a viewport that keeps drawing, and this one is set to update %s, so it has no frame history to reconstruct from. Falling back to bilinear scaling. (Viewport RID %d.)",
+							p_viewport->requested_update_mode == RSE::VIEWPORT_UPDATE_ONCE ? "once" : "never",
+							int64_t(p_viewport->self.get_id())));
+				}
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
 
 			RenderingServerEnums::ViewportMSAA msaa_3d = p_viewport->msaa_3d;
@@ -230,7 +313,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			if (use_taa && scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				// Temporal upscalers can't be used with TAA.
 				// Turn it off and prefer using the temporal upscaler.
-				WARN_PRINT_ONCE("FSR 2 or MetalFX Temporal is not compatible with TAA. Disabling TAA internally.");
+				WARN_PRINT_ONCE("FSR 2, MetalFX Temporal and DLSS are not compatible with TAA. Disabling TAA internally.");
 				use_taa = false;
 			}
 
@@ -253,6 +336,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
 				case RSE::VIEWPORT_SCALING_3D_MODE_FSR:
 				case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
+				case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
 					target_width = p_viewport->size.width;
 					target_height = p_viewport->size.height;
 					render_width = MAX(target_width * scaling_3d_scale, 1.0); // target_width / (target_width * scaling)
@@ -276,6 +360,14 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 					break;
 			}
 
+#ifdef STREAMLINE_ENABLED
+			if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS && target_width > 0 && target_height > 0) {
+				const Size2i input = StreamlineVK::get_singleton()->supported_input_size(Size2i(target_width, target_height), Size2i(render_width, render_height));
+				render_width = input.x;
+				render_height = input.y;
+				scaling_3d_scale = float(render_width) / target_width;
+			}
+#endif
 			uint32_t jitter_phase_count = 0;
 			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
@@ -287,6 +379,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			}
 
 			p_viewport->internal_size = Size2(render_width, render_height);
+			p_viewport->effective_scaling_3d_mode = scaling_3d_mode;
 			p_viewport->jitter_phase_count = jitter_phase_count;
 
 			// At resolution scales lower than 1.0, use negative texture mipmap bias
@@ -332,8 +425,11 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 	}
 
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
+	reset_temporal_history = p_viewport->camera_changed || p_viewport->prev_camera_data_frame + 1 != RSG::rasterizer->get_frame_number();
+	p_viewport->camera_changed = false;
 	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
 
+	reset_temporal_history = false;
 	RENDER_TIMESTAMP("< Render 3D Scene");
 #endif // _3D_DISABLED
 }
@@ -1060,6 +1156,10 @@ void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::Viewpor
 			WARN_PRINT_ONCE_ED("FSR2 3D scaling is only available when using the Forward+ renderer.");
 			return;
 		}
+		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_DLSS) {
+			WARN_PRINT_ONCE_ED("DLSS 3D scaling is only available when using the Forward+ renderer.");
+			return;
+		}
 		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {
 			WARN_PRINT_ONCE_ED("MetalFX Temporal 3D scaling is only available when using the Forward+ renderer.");
 			return;
@@ -1235,7 +1335,20 @@ void RendererViewport::viewport_set_update_mode(RID p_viewport, RSE::ViewportUpd
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+	const bool had_history = _update_mode_has_frame_history(viewport->requested_update_mode);
 	viewport->update_mode = p_mode;
+	viewport->requested_update_mode = p_mode;
+
+	// Whether a temporal upscaler may run here is decided in `_configure_3d_render_buffers`, and
+	// until now this was the only input to that decision with no reconfigure behind it -- so a
+	// viewport that was sized first and set to draw once second kept whatever upscaler it had been
+	// given. Reconfiguring only when the classification flips keeps a bake from reallocating every
+	// time it re-arms UPDATE_ONCE. The post-draw flip to UPDATE_DISABLED deliberately does not come
+	// through here, and writes `update_mode` directly, for the same reason.
+	if (_update_mode_has_frame_history(p_mode) != had_history) {
+		viewport->warned_no_frame_history = false;
+		_configure_3d_render_buffers(viewport);
+	}
 }
 
 RSE::ViewportUpdateMode RendererViewport::viewport_get_update_mode(RID p_viewport) const {
@@ -1320,6 +1433,7 @@ void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+	viewport->camera_changed |= viewport->camera != p_camera;
 	viewport->camera = p_camera;
 }
 
@@ -1331,6 +1445,7 @@ void RendererViewport::viewport_set_scenario(RID p_viewport, RID p_scenario) {
 		RSG::scene->scenario_remove_viewport_visibility_mask(viewport->scenario, p_viewport);
 	}
 
+	viewport->camera_changed |= viewport->scenario != p_scenario;
 	viewport->scenario = p_scenario;
 	if (viewport->use_occlusion_culling) {
 		RendererSceneOcclusionCull::get_singleton()->buffer_set_scenario(p_viewport, p_scenario);
@@ -1603,6 +1718,27 @@ void RendererViewport::viewport_set_measure_render_time(RID p_viewport, bool p_e
 	viewport->measure_render_time = p_enable;
 }
 
+Size2i RendererViewport::viewport_get_internal_size(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, Size2i());
+	return viewport->internal_size;
+}
+
+RSE::ViewportScaling3DMode RendererViewport::viewport_get_effective_scaling_3d_mode(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR);
+	return viewport->effective_scaling_3d_mode;
+}
+
+String RendererViewport::viewport_get_upscaler_status(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, String());
+	if (viewport->render_buffers.is_null()) {
+		return String();
+	}
+	return RSG::scene->debug_get_upscaler_status(viewport->render_buffers);
+}
+
 float RendererViewport::viewport_get_measured_render_time_cpu(RID p_viewport) const {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, 0);
@@ -1766,7 +1902,7 @@ int RendererViewport::get_total_draw_calls_used() const {
 }
 
 int RendererViewport::get_num_viewports_with_motion_vectors() const {
-	return num_viewports_with_motion_vectors;
+	return num_viewports_with_motion_vectors + int(extra_motion_view);
 }
 
 RendererViewport::RendererViewport() {

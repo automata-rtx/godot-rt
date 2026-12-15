@@ -24,7 +24,7 @@ layout(push_constant, std140) uniform Pos {
 
 	float reference_multiplier;
 	float output_max_value;
-	uint pad1;
+	bool force_opaque;
 	uint pad2;
 }
 data;
@@ -70,7 +70,7 @@ layout(push_constant, std140) uniform Pos {
 
 	float reference_multiplier;
 	float output_max_value;
-	uint pad1;
+	bool force_opaque;
 	uint pad2;
 }
 data;
@@ -150,6 +150,9 @@ void main() {
 #else
 	color = texture(src_rt, uv);
 #endif
+	if (data.force_opaque) {
+		color.a = 1.0;
+	}
 
 	// Colorspace conversion for final blit.
 	if (data.target_color_space == COLOR_SPACE_REC709_LINEAR) {

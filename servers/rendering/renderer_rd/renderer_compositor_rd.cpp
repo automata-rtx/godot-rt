@@ -46,6 +46,18 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		return;
 	}
 
+#ifdef STREAMLINE_ENABLED
+	// A single, unscaled 3D view can occupy a subrect of the main backbuffer.
+	// Overlapping blits, HDR conversion and XR require other presentation inputs.
+	if (scene && p_screen == DisplayServerEnums::MAIN_WINDOW_ID && p_amount == 1 && RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen) == 0 &&
+			!p_render_targets[0].multi_view.use_layer && !p_render_targets[0].lens_distortion.apply &&
+			p_render_targets[0].src_rect == Rect2(0, 0, 1, 1) &&
+			RD::get_singleton()->screen_get_color_space(p_screen) == RD::COLOR_SPACE_REC709_NONLINEAR_SRGB) {
+		scene->present_frame_generation(p_render_targets[0].render_target, p_render_targets[0].dst_rect,
+				Size2i(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen)));
+	}
+#endif
+
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin_for_screen(p_screen);
@@ -108,6 +120,10 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		blit.push_constant.k2 = p_render_targets[i].lens_distortion.k2;
 		blit.push_constant.upscale = p_render_targets[i].lens_distortion.upscale;
 		blit.push_constant.aspect_ratio = p_render_targets[i].lens_distortion.aspect_ratio;
+		blit.push_constant.force_opaque = false;
+#ifdef STREAMLINE_ENABLED
+		blit.push_constant.force_opaque = scene && scene->uses_ui_alpha(p_render_targets[i].render_target);
+#endif
 		blit.push_constant.source_is_srgb = !texture_storage->render_target_is_using_hdr(p_render_targets[i].render_target);
 		blit.push_constant.use_debanding = texture_storage->render_target_is_using_debanding(p_render_targets[i].render_target);
 		blit.push_constant.target_color_space = color_space;
@@ -134,6 +150,11 @@ void RendererCompositorRD::begin_frame(double frame_step) {
 }
 
 void RendererCompositorRD::end_frame(bool p_present) {
+#ifdef STREAMLINE_ENABLED
+	if (scene) {
+		scene->finish_frame_generation();
+	}
+#endif
 	RD::get_singleton()->swap_buffers(p_present);
 }
 
@@ -294,6 +315,7 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 	blit.push_constant.k2 = 0;
 	blit.push_constant.upscale = 1.0;
 	blit.push_constant.aspect_ratio = 1.0;
+	blit.push_constant.force_opaque = false;
 	blit.push_constant.source_is_srgb = true;
 	blit.push_constant.use_debanding = false;
 	blit.push_constant.target_color_space = color_space;
