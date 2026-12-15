@@ -1790,13 +1790,15 @@ uint32_t RendererSceneRenderRD::get_max_elements() const {
 
 RendererSceneRenderRD::RendererSceneRenderRD() {
 	singleton = this;
-}
 
-void RendererSceneRenderRD::init() {
+	// Forward+ creates its ray query effects in the derived constructor,
+	// before RendererCompositorRD calls init(). Resolve the shared gate first.
 	rt_buffers_available = RendererRD::RaytracingGeometry::is_enabled() &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
+}
 
+void RendererSceneRenderRD::init() {
 	max_cluster_elements = get_max_elements();
 	RendererRD::LightStorage::get_singleton()->set_max_cluster_elements(max_cluster_elements);
 
