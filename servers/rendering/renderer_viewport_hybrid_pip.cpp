@@ -131,6 +131,10 @@ void RendererViewport::viewport_set_hybrid_pip_enabled(RID p_viewport, bool p_en
 	if (!p_enabled) {
 		viewport->hybrid_pip_configuration.attempt.unref();
 		viewport->hybrid_pip_temporal_motion = false;
+		viewport->hybrid_pip_configuration.mask_lens.clear();
+		viewport->hybrid_pip_configuration.mask_housing.clear();
+		viewport->hybrid_pip_configuration.mask_to_view = Transform3D();
+		viewport->hybrid_pip_configuration.mask_revision++;
 		viewport->scope_buffers.unref();
 	}
 	if (required_before != _viewport_requires_motion_vectors(viewport)) {
@@ -160,6 +164,41 @@ void RendererViewport::viewport_set_hybrid_pip_blur_enabled(RID p_viewport, bool
 	viewport->hybrid_pip_configuration.blur_enabled = p_enabled;
 	if (viewport->hybrid_buffers().is_valid()) {
 		viewport->hybrid_buffers()->set_hybrid_pip_configuration(viewport->hybrid_pip_configuration);
+	}
+}
+
+void RendererViewport::viewport_set_hybrid_pip_mask_geometry(RID p_viewport, const PackedVector3Array &p_lens, const PackedVector3Array &p_housing) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_COND(p_lens.is_empty() && !p_housing.is_empty());
+	// Explicit local-space triangle lists. Keep the per-frame path free of mesh
+	// readback, instance lookups and repeated uploads.
+	for (const PackedVector3Array *faces : { &p_lens, &p_housing }) {
+		ERR_FAIL_COND(faces->size() % 3 != 0 || faces->size() > 3 * 262144);
+		for (const Vector3 &point : *faces) {
+			ERR_FAIL_COND(!point.is_finite());
+		}
+	}
+	auto &scope = viewport->hybrid_pip_configuration;
+	scope.mask_lens = p_lens;
+	scope.mask_housing = p_housing;
+	scope.mask_revision++;
+	if (viewport->hybrid_buffers().is_valid()) {
+		viewport->hybrid_buffers()->set_hybrid_pip_configuration(scope);
+	}
+}
+
+void RendererViewport::viewport_set_hybrid_pip_mask_transform(RID p_viewport, const Transform3D &p_mask_to_view) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	ERR_FAIL_COND(!p_mask_to_view.is_finite());
+	auto &scope = viewport->hybrid_pip_configuration;
+	if (scope.mask_to_view == p_mask_to_view) {
+		return;
+	}
+	scope.mask_to_view = p_mask_to_view;
+	if (viewport->hybrid_buffers().is_valid()) {
+		viewport->hybrid_buffers()->set_hybrid_pip_configuration(scope);
 	}
 }
 

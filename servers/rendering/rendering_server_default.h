@@ -766,6 +766,8 @@ public:
 	FUNC2(viewport_set_hybrid_pip_active, RID, bool)
 	FUNC2(viewport_set_hybrid_pip_blur_enabled, RID, bool)
 	FUNC3(viewport_set_hybrid_pip_region, RID, const Rect2 &, const PackedVector2Array &)
+	FUNC3(viewport_set_hybrid_pip_mask_geometry, RID, const PackedVector3Array &, const PackedVector3Array &)
+	FUNC2(viewport_set_hybrid_pip_mask_transform, RID, const Transform3D &)
 	FUNC5(viewport_set_hybrid_pip_optic_pose, RID, const Rect2 &, const PackedVector2Array &, const Vector2 &, const Vector3 &)
 	FUNC1RC(Dictionary, viewport_get_hybrid_pip_status, RID)
 	FUNC2(viewport_set_scaling_3d_scale, RID, float)

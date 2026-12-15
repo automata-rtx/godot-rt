@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/object/ref_counted.h"
+#include "drivers/vulkan/streamline_vk.h"
 #include "servers/rendering/renderer_rd/hybrid_pip_layout.h"
 #include "servers/rendering/renderer_rd/shaders/effects/hybrid_pip.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
@@ -40,6 +41,30 @@ namespace RendererRD {
 // Composes two already-lit regions, then applies the peripheral presentation
 // blur. Neither output belongs in GI's unblurred outgoing-lighting feedback.
 class HybridPiP {
+#ifdef STREAMLINE_ENABLED
+	// std430, shared with the optional frame-generation compute variant.
+	struct GuidePushConstant {
+		int32_t output_size[2];
+		int32_t crop_position[2];
+		int32_t crop_size[2];
+		int32_t protected_position[2];
+		int32_t protected_size[2];
+		int32_t native_color_size[2];
+		int32_t source_offset[2];
+		float lens_center[2];
+		float lens_radius;
+		uint32_t lens_vertex_count;
+		int32_t background_depth_size[2];
+		int32_t native_depth_size[2];
+		int32_t crop_delta[2];
+		int32_t lens_delta[2];
+		float background_jitter[2];
+		float native_jitter[2];
+		uint32_t lens_only;
+	};
+	static_assert(sizeof(GuidePushConstant) == 124);
+#endif
+
 public:
 	static constexpr uint32_t MAX_APERTURE_VERTICES = 16;
 	static constexpr uint32_t BLUR_TAPS = 16;
@@ -52,7 +77,19 @@ public:
 	private:
 		friend class HybridPiP;
 		RID aperture_uniform;
+#ifdef STREAMLINE_ENABLED
+		RID guide_mask; // Borrowed from this view's mask pass.
+#endif
 		bool pyramid_warmed = false;
+#ifdef STREAMLINE_ENABLED
+		GuidePushConstant mapping = {};
+		Point2i previous_crop;
+		Point2i previous_lens;
+		RID guide_depth;
+		RID guide_motion;
+		Size2i guide_size;
+		void release_guides();
+#endif
 
 	public:
 		~HybridPiPViewData();
@@ -84,6 +121,8 @@ public:
 	struct Settings {
 		bool blur_enabled = true;
 		bool magnify_aperture = false;
+		RID visibility;
+		Rect2i visibility_rect;
 		// Optional output footprint of the reconstructed image when only the
 		// glass receives native-region samples. The housing uses the background.
 		Rect2i lens_only_coverage;
@@ -95,6 +134,19 @@ public:
 		float near_distance = 0.12f;
 		float far_distance = 25.0f;
 	};
+
+#ifdef STREAMLINE_ENABLED
+	struct GuideSource {
+		RID depth;
+		RID motion;
+		Size2i size;
+		Vector2 jitter_pixels;
+	};
+
+	// The first uniform warm-up draw also primes the persistent FG outputs.
+	bool compose_guides(const Ref<HybridPiPViewData> &p_data, const GuideSource &p_background, const GuideSource *p_native,
+			const Size2i &p_size, bool p_reset, RID &r_depth, RID &r_motion);
+#endif
 
 	HybridPiP();
 	~HybridPiP();
@@ -118,6 +170,9 @@ private:
 		MODE_BLUR,
 		MODE_DOWNSAMPLE,
 		MODE_BACKGROUND_FXAA,
+#ifdef STREAMLINE_ENABLED
+		MODE_FRAME_GENERATION,
+#endif
 		MODE_COUNT,
 	};
 	struct ComposePushConstant {
@@ -149,11 +204,12 @@ private:
 	struct ApertureUniform {
 		float eye_box[4];
 		float vertices[MAX_APERTURE_VERTICES][4];
+		int32_t visibility_rect[4]; // Origin and extent in final output pixels.
 		float disk[BLUR_TAPS][4]; // Unit-disk XY and Gaussian weight.
 	};
 	static_assert(sizeof(ComposePushConstant) == 120);
 	static_assert(sizeof(BlurPushConstant) == 56);
-	static_assert(sizeof(ApertureUniform) == 528);
+	static_assert(sizeof(ApertureUniform) == 544);
 
 	HybridPipShaderRD shader;
 	RID shader_version;

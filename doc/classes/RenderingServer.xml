@@ -4477,6 +4477,24 @@
 				Enables or disables the experimental HybridPiP renderer, which defaults to disabled. Disabling a resident scope drops the viewport's scope-buffer reference when the rendering server processes the call. Legacy preparation releases regional state during subsequent rendering. Deactivate and disable when removing a sight. For frequent ADS switches, use [method viewport_set_hybrid_pip_active] instead so prepared resources remain available.
 			</description>
 		</method>
+		<method name="viewport_set_hybrid_pip_mask_geometry">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="lens" type="PackedVector3Array" />
+			<param index="2" name="housing" type="PackedVector3Array" />
+			<description>
+				Registers double-sided local-space triangle lists for the HybridPiP visibility mask. The nearest surface determines visibility. Use [method Mesh.get_faces] on triangle meshes sharing one local coordinate system. Only the lens is required. Two empty arrays restore the polygon mask. Disabling HybridPiP clears this registration.
+				Update the pose with [method viewport_set_hybrid_pip_mask_transform]. Keep supplying the aperture for placement, eye-box size and fallback. The mask only tests the submitted surfaces.
+			</description>
+		</method>
+		<method name="viewport_set_hybrid_pip_mask_transform">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="mask_to_view" type="Transform3D" />
+			<description>
+				Sets the transform from the registered lens and housing mesh coordinates to camera space. Update this with the visible model pose, including scale. For a direct child of an unoffset camera, use its local transform.
+			</description>
+		</method>
 		<method name="viewport_set_hybrid_pip_optic_pose">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />

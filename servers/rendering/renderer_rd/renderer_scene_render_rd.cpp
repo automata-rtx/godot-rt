@@ -1526,16 +1526,21 @@ void RendererSceneRenderRD::render_scene(const Ref<RenderSceneBuffers> &p_render
 	//calls _pre_opaque_render between depth pre-pass and opaque pass
 #ifdef STREAMLINE_ENABLED
 	capture_ui_alpha = false;
-	// A composed scope has no single motion/depth field for DLSS-G. The
-	// presentation manager retires the previous owner at the end of this frame.
+	// The ordinary viewport owns presentation even when the resident scope
+	// parent draws. SR keeps its independent region-local handles.
+	frame_generation_guides = {};
 	frame_generation_requested = dlss_effect && p_reflection_probe.is_null() && rb.is_valid() &&
-			!rb->get_hybrid_pip_configuration().resident_parent &&
 			RSG::viewport->is_frame_generation_target(rb->get_render_target());
+	if (frame_generation_requested) {
+		frame_generation_owner = RSG::viewport->get_frame_generation_owner();
+		frame_generation_requested = frame_generation_owner.is_valid() && frame_generation_owner->get_render_target() == rb->get_render_target();
+	}
 #endif
 	_render_scene(&render_data, clear_color);
 
 #ifdef STREAMLINE_ENABLED
 	_process_frame_generation(rb, &scene_data, p_reflection_probe);
+	frame_generation_owner.unref();
 #endif
 }
 
@@ -1566,20 +1571,25 @@ void RendererSceneRenderRD::_process_frame_generation(const Ref<RenderSceneBuffe
 
 	const RID render_target = p_render_buffers->get_render_target();
 
-	if (!frame_generation_requested || !p_render_buffers->has_velocity_buffer(false)) {
+	if (!frame_generation_requested) {
+		return;
+	}
+	const bool composed = frame_generation_guides.depth.is_valid() && frame_generation_guides.velocity.is_valid();
+	if (!composed && (p_render_buffers != frame_generation_owner || !p_render_buffers->has_velocity_buffer(false))) {
 		return;
 	}
 
 	RendererRD::DLSSFrameGeneration::Parameters params;
-	params.viewport = p_render_buffers->get_streamline_viewport(0);
+	params.viewport = frame_generation_owner->get_streamline_viewport(0);
 	params.render_target = render_target;
 	params.capture_ui_alpha = capture_ui_alpha;
-	params.reset_accumulation = RSG::viewport->needs_temporal_reset();
+	params.regional = frame_generation_guides.regional;
+	params.reset_accumulation = RSG::viewport->needs_temporal_reset() || frame_generation_guides.reset;
 	params.output_size = p_render_buffers->get_target_size();
-	params.internal_size = p_render_buffers->get_internal_size();
+	params.internal_size = frame_generation_owner->get_internal_size();
 	params.hudless_source = RendererRD::TextureStorage::get_singleton()->render_target_get_rd_texture(render_target);
-	params.depth = p_render_buffers->get_depth_texture(0);
-	params.velocity = p_render_buffers->get_velocity_buffer(false, 0);
+	params.depth = composed ? frame_generation_guides.depth : p_render_buffers->get_depth_texture(0);
+	params.velocity = composed ? frame_generation_guides.velocity : p_render_buffers->get_velocity_buffer(false, 0);
 
 	const real_t fov = p_scene_data->cam_projection.get_fov();
 	const real_t aspect = p_scene_data->cam_projection.get_aspect();
@@ -1587,7 +1597,8 @@ void RendererSceneRenderRD::_process_frame_generation(const Ref<RenderSceneBuffe
 	params.z_far = p_scene_data->z_far;
 	params.fov_y = float(p_scene_data->cam_projection.get_fovy(fov, 1.0 / aspect));
 	params.aspect = float(aspect);
-	params.jitter = p_scene_data->taa_jitter * Vector2(p_render_buffers->get_internal_size()) * 0.5f;
+	// Each child jitter was consumed when sampling the guides on the presentation grid.
+	params.jitter = composed ? Vector2() : p_scene_data->taa_jitter * Vector2(params.internal_size) * 0.5f;
 	params.orthographic = p_scene_data->cam_orthogonal;
 
 	Projection correction;
@@ -1658,7 +1669,9 @@ String RendererSceneRenderRD::debug_get_upscaler_status(const Ref<RenderSceneBuf
 #ifdef STREAMLINE_ENABLED
 	const Ref<RenderSceneBuffersRD> rb = p_render_buffers;
 	StreamlineVK *streamline = StreamlineVK::get_singleton();
-	if (rb.is_null() || streamline == nullptr || !rb->has_streamline_viewport()) {
+	// Streamline retains its last configuration across one-shot captures and
+	// upscaler switches. Only report that preset while these buffers use DLSS.
+	if (rb.is_null() || rb->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_DLSS || streamline == nullptr || !rb->has_streamline_viewport()) {
 		return String();
 	}
 	// View 0: a debug overlay reports the one the reader is looking at, and the editor is never
@@ -1932,13 +1945,15 @@ uint32_t RendererSceneRenderRD::get_max_elements() const {
 
 RendererSceneRenderRD::RendererSceneRenderRD() {
 	singleton = this;
-}
 
-void RendererSceneRenderRD::init() {
+	// Forward+ creates its ray query effects in the derived constructor,
+	// before RendererCompositorRD calls init(). Resolve the shared gate first.
 	rt_buffers_available = RendererRD::RaytracingGeometry::is_enabled() &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
+}
 
+void RendererSceneRenderRD::init() {
 	max_cluster_elements = get_max_elements();
 	RendererRD::LightStorage::get_singleton()->set_max_cluster_elements(max_cluster_elements);
 

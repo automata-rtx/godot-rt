@@ -149,6 +149,7 @@ public:
 		uint32_t viewport = 0;
 		RID render_target;
 		bool capture_ui_alpha = false;
+		bool regional = false;
 		Size2i output_size;
 		Size2i internal_size;
 
@@ -185,6 +186,7 @@ private:
 	Rect2i previous_rect;
 	Size2i previous_input;
 	bool submitted = false;
+	bool previous_regional = false;
 	RID ui_alpha;
 	Size2i ui_size;
 	void release_ui_alpha();

@@ -55,12 +55,6 @@ layout(set = 0, binding = 3) uniform sampler2D native_depth;
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D composed_color;
 layout(r32f, set = 0, binding = 5) uniform restrict writeonly image2D composed_depth;
 
-layout(set = 0, binding = 6, std140) uniform LensAperture {
-	vec4 eye_box;
-	vec4 vertices[16];
-}
-lens;
-
 layout(push_constant, std430) uniform Params {
 	vec4 depth_unproject;
 	ivec2 output_size;
@@ -82,6 +76,22 @@ layout(push_constant, std430) uniform Params {
 params;
 #endif
 
+#if defined(MODE_COMPOSE) || defined(MODE_FRAME_GENERATION)
+layout(set = 0, binding = 7) uniform sampler2D visibility_mask;
+#elif defined(MODE_BLUR)
+layout(set = 0, binding = 4) uniform sampler2D visibility_mask;
+#endif
+
+#if defined(MODE_COMPOSE) || defined(MODE_FRAME_GENERATION) || defined(MODE_BLUR)
+float mask_value(ivec2 pos, ivec4 rect) {
+	ivec2 local = pos - rect.xy;
+	if (any(lessThan(local, ivec2(0))) || any(greaterThanEqual(local, rect.zw))) {
+		return 0.0;
+	}
+	return texelFetch(visibility_mask, local, 0).r;
+}
+#endif
+
 #ifdef MODE_BLUR
 layout(set = 0, binding = 0) uniform sampler2D source_color;
 layout(set = 0, binding = 1) uniform sampler2D source_depth;
@@ -92,6 +102,7 @@ layout(rgba16f, set = 0, binding = 2) uniform restrict writeonly image2D blurred
 layout(set = 0, binding = 3, std140) uniform Aperture {
 	vec4 eye_box;
 	vec4 vertices[16];
+	ivec4 visibility_rect;
 	vec4 disk[16];
 }
 aperture;
@@ -105,6 +116,122 @@ layout(push_constant, std430) uniform Params {
 	vec2 aperture_feather;
 }
 params;
+#endif
+
+#ifdef MODE_FRAME_GENERATION
+layout(set = 0, binding = 0) uniform sampler2D background_depth;
+layout(set = 0, binding = 1) uniform sampler2D background_motion;
+layout(set = 0, binding = 2) uniform sampler2D native_depth;
+layout(set = 0, binding = 3) uniform sampler2D native_motion;
+layout(r32f, set = 0, binding = 4) uniform restrict writeonly image2D guide_depth;
+layout(rg16f, set = 0, binding = 5) uniform restrict writeonly image2D guide_motion;
+
+layout(push_constant, std430) uniform GuideParams {
+	ivec2 output_size;
+	ivec2 crop_position;
+	ivec2 crop_size;
+	ivec2 protected_position;
+	ivec2 protected_size;
+	ivec2 native_color_size;
+	ivec2 source_offset;
+	vec2 lens_center;
+	float lens_radius;
+	uint lens_vertex_count;
+	ivec2 background_depth_size;
+	ivec2 native_depth_size;
+	ivec2 crop_delta;
+	ivec2 lens_delta;
+	vec2 background_jitter;
+	vec2 native_jitter;
+	uint lens_only;
+}
+params;
+#endif
+
+#if defined(MODE_COMPOSE) || defined(MODE_FRAME_GENERATION)
+layout(set = 0, binding = 6, std140) uniform LensAperture {
+	vec4 eye_box;
+	vec4 vertices[16];
+	ivec4 visibility_rect;
+}
+lens;
+
+// Geometry can have holes or disconnected pieces. Use the analytical
+// circle clipped by the aperture polygon only without a visibility pass.
+float lens_coverage(vec2 pixel, ivec2 pixel_index) {
+	if (lens.visibility_rect.z > 0) {
+		return mask_value(pixel_index, lens.visibility_rect);
+	}
+	float distance_inside = params.lens_radius - distance(pixel, params.lens_center);
+	if (distance_inside <= -0.5) {
+		return 0.0;
+	}
+	vec2 previous = lens.vertices[params.lens_vertex_count - 1u].xy * vec2(params.output_size);
+	for (uint i = 0u; i < params.lens_vertex_count; ++i) {
+		vec2 current = lens.vertices[i].xy * vec2(params.output_size);
+		vec2 edge = current - previous;
+		vec2 normal = vec2(-edge.y, edge.x) / max(length(edge), 1e-6);
+		if (dot(params.lens_center - previous, normal) < 0.0) {
+			normal = -normal;
+		}
+		distance_inside = min(distance_inside, dot(pixel - previous, normal));
+		previous = current;
+	}
+	return clamp(distance_inside + 0.5, 0.0, 1.0);
+}
+
+#endif
+
+#ifdef MODE_FRAME_GENERATION
+void main() {
+	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(guide_depth);
+	if (any(greaterThanEqual(pos, size))) {
+		return;
+	}
+
+	// Use continuous presentation coordinates. Never round through a child
+	// color texture before selecting a depth/motion pair at its raster size.
+	vec2 uv = (vec2(pos) + 0.5) / vec2(size);
+	// Classify half-open bounds exactly, even when the guide center lies
+	// on an integer output edge. A rounded UV times width can land just below.
+	ivec2 numerator = (2 * pos + 1) * params.output_size;
+	ivec2 denominator = 2 * size;
+	ivec2 corner = numerator / denominator;
+	vec2 pixel = vec2(corner) + vec2(numerator - corner * denominator) / vec2(denominator);
+	vec2 crop_pixel = pixel - vec2(params.crop_position);
+	vec2 lens_pixel = crop_pixel + vec2(params.source_offset);
+	ivec2 crop_texel = corner - params.crop_position;
+	ivec2 lens_texel = crop_texel + params.source_offset;
+	bool in_crop = all(greaterThanEqual(crop_texel, ivec2(0))) && all(lessThan(crop_texel, params.crop_size));
+	bool in_protected = all(greaterThanEqual(corner, params.protected_position)) && all(lessThan(corner, params.protected_position + params.protected_size));
+	bool in_lens = all(greaterThanEqual(lens_texel, ivec2(0))) && all(lessThan(lens_texel, params.native_color_size));
+	bool glass = params.lens_vertex_count > 0u && (params.lens_only != 0u ? in_lens : in_protected) && lens_coverage(pixel, corner) >= 0.5;
+
+	float depth;
+	vec2 motion;
+	if (glass || (params.lens_only == 0u && in_crop)) {
+		// Child motion is previous UV minus current UV, with jitter removed.
+		// Map both endpoints through the corresponding frame's placement. The
+		// magnified image has one display pixel per reconstructed texel.
+		vec2 extent = vec2(glass ? params.native_color_size : params.crop_size);
+		vec2 local_uv = (glass ? lens_pixel : crop_pixel) / extent;
+		ivec2 source = clamp(ivec2(floor(local_uv * vec2(params.native_depth_size) + params.native_jitter)), ivec2(0), params.native_depth_size - 1);
+		depth = texelFetch(native_depth, source, 0).r;
+		vec2 delta = vec2(glass ? params.lens_delta : params.crop_delta);
+		motion = (texelFetch(native_motion, source, 0).rg * extent + delta) / vec2(params.output_size);
+	} else {
+		ivec2 source = clamp(ivec2(floor(uv * vec2(params.background_depth_size) + params.background_jitter)), ivec2(0), params.background_depth_size - 1);
+		depth = texelFetch(background_depth, source, 0).r;
+		motion = texelFetch(background_motion, source, 0).rg;
+	}
+	// Never average across the glass edge or interpolate between surfaces.
+	if (any(isnan(motion)) || any(isinf(motion))) {
+		motion = vec2(0.0);
+	}
+	imageStore(guide_depth, pos, vec4(depth));
+	imageStore(guide_motion, pos, vec4(motion, 0.0, 0.0));
+}
 #endif
 
 #if defined(MODE_COMPOSE) || defined(MODE_BLUR)
@@ -160,27 +287,6 @@ vec4 scope_color(ivec2 crop_pixel, vec2 crop_uv) {
 	return textureLod(native_color, coord / vec2(textureSize(native_color, 0)), 0.0);
 }
 
-// The glass is circular. The projected opening of the housing occludes it
-// along the octagon flats. Only its one-pixel coverage edge needs a blend.
-float lens_coverage(vec2 pixel) {
-	float distance_inside = params.lens_radius - distance(pixel, params.lens_center);
-	if (distance_inside <= -0.5) {
-		return 0.0;
-	}
-	vec2 previous = lens.vertices[params.lens_vertex_count - 1u].xy * vec2(params.output_size);
-	for (uint i = 0u; i < params.lens_vertex_count; ++i) {
-		vec2 current = lens.vertices[i].xy * vec2(params.output_size);
-		vec2 edge = current - previous;
-		vec2 normal = vec2(-edge.y, edge.x) / max(length(edge), 1e-6);
-		if (dot(params.lens_center - previous, normal) < 0.0) {
-			normal = -normal;
-		}
-		distance_inside = min(distance_inside, dot(pixel - previous, normal));
-		previous = current;
-	}
-	return clamp(distance_inside + 0.5, 0.0, 1.0);
-}
-
 vec4 lens_color(ivec2 texel, vec2 pixel) {
 	vec4 color = texelFetch(native_color, texel, 0);
 	if (lens.eye_box.z > 0.0) {
@@ -233,7 +339,7 @@ void main() {
 		// Here the crop is the source field of view. The lens can extend
 		// beyond that crop on the display while still having a 1:1 texel map.
 		if (all(greaterThanEqual(lens_texel, ivec2(0))) && all(lessThan(lens_texel, params.native_color_size))) {
-			glass = lens_coverage(pixel);
+			glass = lens_coverage(pixel, pos);
 			if (glass >= 1.0) {
 				vec2 uv = (vec2(lens_texel) + 0.5) / vec2(params.native_color_size);
 				imageStore(composed_color, pos, lens_color(lens_texel, pixel));
@@ -248,7 +354,7 @@ void main() {
 		float depth = region_depth(native_depth, params.native_depth_size, crop_uv);
 		vec4 color = scope_color(crop_pixel, crop_uv);
 		if (params.lens_vertex_count != 0u) {
-			float coverage = lens_coverage(pixel);
+			float coverage = lens_coverage(pixel, pos);
 			if (coverage > 0.0) {
 				ivec2 source = clamp(crop_pixel + params.source_offset, ivec2(0), params.native_color_size - 1);
 				vec2 uv = (vec2(source) + 0.5) / vec2(params.native_color_size);
@@ -321,7 +427,12 @@ void main() {
 		return;
 	}
 	vec2 pixel = vec2(pos) + 0.5;
-	float outside = smoothstep(params.aperture_feather.x, params.aperture_feather.y, aperture_distance(pixel));
+	float outside;
+	if (aperture.visibility_rect.z > 0) {
+		outside = 1.0 - mask_value(pos, aperture.visibility_rect);
+	} else {
+		outside = smoothstep(params.aperture_feather.x, params.aperture_feather.y, aperture_distance(pixel));
+	}
 	float distance = view_distance(texelFetch(source_depth, pos, 0).r);
 	float radius = mix(params.blur_range.x, params.blur_range.y, smoothstep(params.blur_range.z, params.blur_range.w, distance)) * outside;
 	if (radius <= 0.25) {
