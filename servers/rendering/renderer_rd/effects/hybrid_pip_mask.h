@@ -58,7 +58,7 @@ class HybridPiPMask {
 public:
 	~HybridPiPMask();
 	void clear();
-	bool draw(const RenderSceneBuffers::HybridPiPConfiguration &p_config, const Projection &p_camera, Size2i p_output, Rect2i p_coverage, Rect2i &r_rect);
+	bool draw(const RenderSceneBuffers::HybridPiPConfiguration &p_config, const Projection &p_camera, Size2i p_output, Rect2i p_coverage, bool p_extend_housing, Rect2i &r_rect);
 	RID texture() const { return color; }
 };
 

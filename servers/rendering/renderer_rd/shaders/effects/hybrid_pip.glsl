@@ -88,7 +88,8 @@ float mask_value(ivec2 pos, ivec4 rect) {
 	if (any(lessThan(local, ivec2(0))) || any(greaterThanEqual(local, rect.zw))) {
 		return 0.0;
 	}
-	return texelFetch(visibility_mask, local, 0).r;
+	// Housing and clear pixels never expose glass in the visible image.
+	return step(0.75, texelFetch(visibility_mask, local, 0).r);
 }
 #endif
 
@@ -144,6 +145,7 @@ layout(push_constant, std430) uniform GuideParams {
 	vec2 background_jitter;
 	vec2 native_jitter;
 	uint lens_only;
+	uint extend_housing;
 }
 params;
 #endif
@@ -183,6 +185,8 @@ float lens_coverage(vec2 pixel, ivec2 pixel_index) {
 #endif
 
 #ifdef MODE_FRAME_GENERATION
+#include "hybrid_pip_housing_inc.glsl"
+
 void main() {
 	ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = imageSize(guide_depth);
@@ -207,6 +211,13 @@ void main() {
 	bool in_protected = all(greaterThanEqual(corner, params.protected_position)) && all(lessThan(corner, params.protected_position + params.protected_size));
 	bool in_lens = all(greaterThanEqual(lens_texel, ivec2(0))) && all(lessThan(lens_texel, params.native_color_size));
 	bool glass = params.lens_vertex_count > 0u && (params.lens_only != 0u ? in_lens : in_protected) && lens_coverage(pixel, corner) >= 0.5;
+	if (params.extend_housing != 0u && in_lens && !glass) {
+		ivec2 local = corner - lens.visibility_rect.xy;
+		if (all(greaterThanEqual(local, ivec2(0))) && all(lessThan(local, lens.visibility_rect.zw))) {
+			glass = optic_housing(texelFetch(visibility_mask, local, 0).r) &&
+					optic_interior(visibility_mask, local, lens.visibility_rect.zw);
+		}
+	}
 
 	float depth;
 	vec2 motion;

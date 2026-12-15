@@ -496,6 +496,7 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		result["region_count"] = p_ready ? (p_active ? 2 : 1) : 0;
 #ifdef STREAMLINE_ENABLED
 		result["frame_generation_guide_size"] = frame_generation_guides.depth.is_valid() ? frame_generation_owner->get_internal_size() : Size2i();
+		result["frame_generation_optic_overlay"] = frame_generation_guides.depth.is_valid() && frame_generation_guides.optic.color.is_valid();
 #endif
 #ifdef RB_SCOPE_AMD_GI_BATCH
 		result["gi_frame"] = RendererRD::AMDGI::get_batch_completed_frame(parent);
@@ -693,12 +694,16 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	// Even an initially active request first completes uniform rendering and
 	// inactive-region preparation, so either subsequent mode has warm resources.
 	const bool active = configuration.active && owner->screen_effects_warmed && !owner->recovering;
+	bool extend_housing = false;
+#ifdef STREAMLINE_ENABLED
+	extend_housing = lens_only && frame_generation_requested && dlss_effect->supports_optic_overlay() && bool(GLOBAL_GET("rendering/streamline/hud_mask"));
+#endif
 	if (configuration.mask_lens.is_empty()) {
 		owner->mask.clear();
 	} else if (configuration.active) {
 		// Also prime the raster pipeline during the initial uniform warm-up.
 		RENDER_TIMESTAMP("HybridPiP lens visibility");
-		if (!owner->mask.draw(configuration, p_render_data->scene_data->cam_projection, output_size, aperture_coverage, mask_rect)) {
+		if (!owner->mask.draw(configuration, p_render_data->scene_data->cam_projection, output_size, aperture_coverage, extend_housing, mask_rect)) {
 			WARN_PRINT_ONCE("HybridPiP lens visibility unavailable. Using the aperture polygon.");
 		}
 	}
@@ -966,6 +971,15 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		if (!hybrid_compositor->render(owner->compositor, inputs, owner->outputs, layout, p_render_data->scene_data->get_cam_projection().inverse(), owner->aperture, settings)) {
 			return present_after_failure("regional_composition_failed_uniform_recovery_pending");
 		}
+#ifdef STREAMLINE_ENABLED
+		if (extend_housing && mask_rect.has_area()) {
+			frame_generation_guides.optic_source = inputs.native_color;
+			frame_generation_guides.optic_size = inputs.native_color_size;
+			frame_generation_guides.optic.source_origin = lens_only_coverage.position;
+			frame_generation_guides.optic.mask = settings.visibility;
+			frame_generation_guides.optic.mask_origin = mask_rect.position;
+		}
+#endif
 		owner->last_frame[1] = owner->last_frame[2] = frame;
 		owner->previous_layout = layout;
 		owner->produced_parent = true;
@@ -974,6 +988,9 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		owner->recovering = false;
 		owner->produced_parent = true;
 	}
+	// Tone mapping determines whether a matching HUD-less continuation is
+	// available. Resolve guides afterwards, before the final FG capture.
+	_render_scene_present(p_render_data, presentation);
 #ifdef STREAMLINE_ENABLED
 	if (frame_generation_requested) {
 		RendererRD::HybridPiP::GuideSource sources[2];
@@ -993,7 +1010,8 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		// suppress interpolation, but never the already rendered scope image.
 		RENDER_TIMESTAMP("HybridPiP FG guides");
 		if (!hybrid_compositor->compose_guides(owner->compositor, sources[0], active ? &sources[1] : nullptr,
-					frame_generation_owner->get_internal_size(), frame_generation_guides.reset, frame_generation_guides.depth, frame_generation_guides.velocity)) {
+					frame_generation_owner->get_internal_size(), frame_generation_guides.reset, frame_generation_guides.optic.color.is_valid(),
+					frame_generation_guides.depth, frame_generation_guides.velocity)) {
 			frame_generation_requested = false;
 			WARN_PRINT_ONCE("HybridPiP: unavailable depth or motion guides, skipping frame generation.");
 		}
@@ -1002,6 +1020,5 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	owner->last_mask_revision = configuration.mask_revision;
 	owner->last_geometry_mask = mask_rect.has_area();
 	status(true, active, "ready");
-	_render_scene_present(p_render_data, presentation);
 	return true;
 }

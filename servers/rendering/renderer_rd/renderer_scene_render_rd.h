@@ -123,6 +123,9 @@ protected:
 	bool frame_generation_requested = false;
 	// Per-draw only. Never consume a regional texture left by an earlier frame.
 	struct FrameGenerationGuides {
+		RendererRD::DLSSOpticOverlay optic;
+		RID optic_source;
+		Size2i optic_size;
 		RID depth;
 		RID velocity;
 		bool regional = false;

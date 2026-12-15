@@ -42,6 +42,15 @@
 
 namespace RendererRD {
 
+// Borrowed until presentation. A valid color means the FG guide pass also
+// used the hidden part of the reconstructed lens.
+struct DLSSOpticOverlay {
+	RID color;
+	RID mask;
+	Point2i mask_origin;
+	Point2i source_origin;
+};
+
 // DLSS super resolution, as a temporal upscaler beside FSR2 and MetalFX.
 //
 // Unlike those two the work is not recorded by the engine at all: Streamline is handed the raw
@@ -71,6 +80,7 @@ class DLSSEffect {
 	DlssReactiveShaderRD reactive_shader;
 	RID reactive_shader_version;
 	RID reactive_pipeline;
+	RID optic_pipeline;
 
 	struct ReactivePushConstant {
 		int32_t size[2];
@@ -79,13 +89,21 @@ class DLSSEffect {
 	};
 	static_assert(sizeof(ReactivePushConstant) == 16, "ReactivePushConstant must match dlss_reactive.glsl.");
 
+	struct OpticPushConstant {
+		ReactivePushConstant base;
+		int32_t mask_origin[2];
+		int32_t source_origin[2];
+	};
+	static_assert(sizeof(OpticPushConstant) == 32);
+
 public:
 	DLSSEffect();
 	~DLSSEffect();
+	bool supports_optic_overlay() const { return optic_pipeline.is_valid(); }
 
 	// Fills p_dest (single channel, internal size) from p_color's alpha. Returns
 	// false if the pass could not run, in which case p_dest must not be tagged.
-	bool build_reactive_mask(RID p_color, RID p_dest, const Size2i &p_size, float p_scale);
+	bool build_reactive_mask(RID p_color, RID p_dest, const Size2i &p_size, float p_scale, const DLSSOpticOverlay *p_optic = nullptr, RID p_hudless = RID());
 	struct Parameters {
 		Ref<HybridPiPAttempt> scope_attempt;
 		HybridPiPAttempt::Resolve scope_region = HybridPiPAttempt::BACKGROUND;
@@ -155,6 +173,7 @@ public:
 
 		// The render target, still holding the tone-mapped 3D image with nothing drawn over it.
 		RID hudless_source;
+		DLSSOpticOverlay optic;
 		RID depth;
 		RID velocity;
 
@@ -187,6 +206,7 @@ private:
 	Size2i previous_input;
 	bool submitted = false;
 	bool previous_regional = false;
+	bool previous_optic = false;
 	RID ui_alpha;
 	Size2i ui_size;
 	void release_ui_alpha();
