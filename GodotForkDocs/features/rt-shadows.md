@@ -1,6 +1,6 @@
 # Ray-traced shadows • 4.8
 
-Forward+ on Vulkan with hardware ray queries and buffer device addresses. This branch includes [the shared foundation](shared-raytracing.md) and replaces eligible opaque shadow maps. AMD GI is separate.
+Forward+ on Vulkan with hardware ray queries and buffer device addresses. The [shared foundation](shared-raytracing.md) supplies mesh access. The standalone shadow branch replaces eligible opaque shadow maps. The combined build also uses the foundation for AMD GI. Enabling GI and opting the sun into traced shadows are separate choices.
 
 ## Enable and control
 

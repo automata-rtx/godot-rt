@@ -1,6 +1,6 @@
 # RT shadows on Godot 4.8 stable
 
-The feature branch `feature/4.8-rt-shadows` descends from `feature/4.8-rt-core` at `84e288f24d`. Start with [shared RT](shared-raytracing.md). See [settings and limits](../../GodotForkDocs/features/rt-shadows.md) for the 16 project keys and Light3D defaults. Paths below start at `servers/rendering/`.
+The feature branch `feature/4.8-rt-shadows` includes `feature/4.8-rt-core` through the constructor-order fix `1ace1e1a8f`. Start with [shared RT](shared-raytracing.md). See [settings and limits](../../GodotForkDocs/features/rt-shadows.md) for the 16 project keys and Light3D defaults. Paths below start at `servers/rendering/`.
 
 ## Ownership and order
 
@@ -14,7 +14,7 @@ The feature branch `feature/4.8-rt-shadows` descends from `feature/4.8-rt-core` 
 
 ## Lighting and integration
 
-- Match `storage_rd/light_storage.*` and `shaders/light_data_inc.glsl` under `renderer_rd/`. Local rows are 224 bytes with RT slot and map opacity at 88 and 92. Sun rows are 480 bytes with slot, map opacity, caster mask, RT softness and contact index at 64, 68, 84, 88 and 92. Matrices start at 192. Recheck all consumers including Mobile, fog and future GI light capture after a layout change.
+- Match `storage_rd/light_storage.*` and `shaders/light_data_inc.glsl` under `renderer_rd/`. Local rows are 224 bytes with RT slot and map opacity at 88 and 92. Sun rows are 480 bytes with slot, map opacity, caster mask, RT softness and contact index at 64, 68, 84, 88 and 92. Matrices start at 192. Recheck all consumers including Mobile, fog and GI light capture in the combined build after a layout change.
 - Keep set 1 binding 37 for directional contacts and 38 for material feedback. Use 39 and 40 for visibility and unsigned indices in Forward+. Preserve bit 9 of the scene flags for the transparent pass. Depth-writing alpha prepasses can use the mask. Other transparent fragments, transmission and positional fog need a real map. Directional fog lazily enables ray-query density variants with TLAS at set 2 binding 0. Keep both SDFGI variants.
 - In the directional shader the mask already contains the distance fade. Preserve the baked shadowmask replace and overlay equations and apply opacity once. Use the current light's contact layer independently of cascade draw count. For a later merge with the contact-shadow branch, keep its corrected projections and matching SSEffects implementation together, plus its optional caster and fade controls. This standalone version passes raw view projections to stock 4.8 SSEffects, which applies depth correction internally. Avoid correcting twice. Keep both normal and caster attachments when integrating.
 - The GI branch should use the same shared geometry and ray-query hit range. Do not key GI availability on a live shadow mask. Keep each client's light list, instance policy, history and TLAS independent.
