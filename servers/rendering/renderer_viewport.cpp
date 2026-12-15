@@ -166,6 +166,9 @@ static bool _update_mode_has_frame_history(RSE::ViewportUpdateMode p_mode) {
 }
 
 void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
+	// Output changes can invalidate both configurations. Switching ADS never comes here.
+	p_viewport->hybrid_pip_configuration.attempt.unref();
+	p_viewport->scope_buffers.unref();
 	if (p_viewport->render_buffers.is_valid()) {
 		if (p_viewport->size.width == 0 || p_viewport->size.height == 0) {
 			p_viewport->render_buffers.unref();
@@ -401,6 +404,10 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			rb_config.set_use_debanding(p_viewport->use_debanding);
 
 			p_viewport->render_buffers->configure(&rb_config);
+			p_viewport->render_buffers->set_hybrid_pip_status(Dictionary());
+			if (!p_viewport->hybrid_pip_configuration.resident_parent) {
+				p_viewport->render_buffers->set_hybrid_pip_configuration(p_viewport->hybrid_pip_configuration);
+			}
 		}
 	}
 }
@@ -408,6 +415,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 void RendererViewport::_draw_3d(Viewport *p_viewport) {
 #ifndef _3D_DISABLED
 	RENDER_TIMESTAMP("> Render 3D Scene");
+	_update_hybrid_pip_motion(p_viewport);
 
 	if (p_viewport->use_occlusion_culling) {
 		if (p_viewport->occlusion_buffer_dirty) {
@@ -425,9 +433,10 @@ void RendererViewport::_draw_3d(Viewport *p_viewport) {
 	}
 
 	float screen_mesh_lod_threshold = p_viewport->mesh_lod_threshold / float(p_viewport->size.width);
-	reset_temporal_history = p_viewport->camera_changed || p_viewport->prev_camera_data_frame + 1 != RSG::rasterizer->get_frame_number();
+	const bool draw_scope = _select_hybrid_pip_buffers(p_viewport);
+	reset_temporal_history = p_viewport->camera_changed || !p_viewport->prev_camera_data_frame || p_viewport->prev_camera_data_frame + 1 != RSG::rasterizer->get_frame_number();
 	p_viewport->camera_changed = false;
-	RSG::scene->render_camera(p_viewport->render_buffers, p_viewport->camera, p_viewport->scenario, p_viewport->self, p_viewport->internal_size, p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
+	RSG::scene->render_camera(p_viewport->last_drawn_buffers(), p_viewport->camera, p_viewport->scenario, p_viewport->self, draw_scope ? p_viewport->size : p_viewport->internal_size, draw_scope ? 0 : p_viewport->jitter_phase_count, screen_mesh_lod_threshold, p_viewport->shadow_atlas, p_viewport->window_output_max_value, &p_viewport->render_info);
 
 	reset_temporal_history = false;
 	RENDER_TIMESTAMP("< Render 3D Scene");
@@ -1247,7 +1256,7 @@ void RendererViewport::_viewport_set_size(Viewport *p_viewport, int p_width, int
 }
 
 bool RendererViewport::_viewport_requires_motion_vectors(Viewport *p_viewport) {
-	return p_viewport->use_taa ||
+	return p_viewport->use_taa || p_viewport->hybrid_pip_temporal_motion ||
 			RSE::scaling_3d_mode_type(p_viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ||
 			p_viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS || p_viewport->force_motion_vectors;
 }
@@ -1395,7 +1404,8 @@ void RendererViewport::viewport_set_prev_camera_data(RID p_viewport, const Rende
 const RendererSceneRender::CameraData *RendererViewport::viewport_get_prev_camera_data(RID p_viewport) {
 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, nullptr);
-	return &viewport->prev_camera_data;
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	return viewport->prev_camera_data_frame != 0 && viewport->prev_camera_data_frame + 1 == frame ? &viewport->prev_camera_data : nullptr;
 }
 
 void RendererViewport::viewport_set_disable_2d(RID p_viewport, bool p_disable) {
@@ -1434,6 +1444,10 @@ void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
 	ERR_FAIL_NULL(viewport);
 
 	viewport->camera_changed |= viewport->camera != p_camera;
+	if (viewport->camera != p_camera) {
+		viewport->hybrid_pip_configuration.attempt.unref();
+		viewport->prev_camera_data_frame = 0;
+	}
 	viewport->camera = p_camera;
 }
 
@@ -1446,6 +1460,10 @@ void RendererViewport::viewport_set_scenario(RID p_viewport, RID p_scenario) {
 	}
 
 	viewport->camera_changed |= viewport->scenario != p_scenario;
+	if (viewport->scenario != p_scenario) {
+		viewport->hybrid_pip_configuration.attempt.unref();
+		viewport->prev_camera_data_frame = 0;
+	}
 	viewport->scenario = p_scenario;
 	if (viewport->use_occlusion_culling) {
 		RendererSceneOcclusionCull::get_singleton()->buffer_set_scenario(p_viewport, p_scenario);
@@ -1828,6 +1846,7 @@ bool RendererViewport::free(RID p_rid) {
 	if (viewport_owner.owns(p_rid)) {
 		Viewport *viewport = viewport_owner.get_or_null(p_rid);
 
+		viewport->scope_buffers.unref();
 		RSG::texture_storage->render_target_free(viewport->render_target);
 		RSG::light_storage->shadow_atlas_free(viewport->shadow_atlas);
 		if (viewport->render_buffers.is_valid()) {

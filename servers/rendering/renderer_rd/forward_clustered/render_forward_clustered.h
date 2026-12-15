@@ -57,6 +57,12 @@
 #define RB_TEX_VOXEL_GI SNAME("voxel_gi")
 #define RB_TEX_VOXEL_GI_MSAA SNAME("voxel_gi_msaa")
 
+namespace RendererRD {
+class HybridPiP;
+struct HybridPiPLayout;
+struct HybridPiPRegion;
+} // namespace RendererRD
+
 namespace RendererSceneRenderImplementation {
 
 class RenderForwardClustered : public RendererSceneRenderRD {
@@ -799,6 +805,99 @@ private:
 	void _process_ssr(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_slices, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_transform);
 	void _process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const RenderShadowData *p_render_shadows, float p_taa_frame_count);
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
+	struct PreOpaqueView {
+		Ref<RenderSceneBuffersRD> buffers;
+		Ref<RenderBufferDataForwardClustered> forward_buffers;
+	};
+	enum SceneScaleType {
+		SCALE_NONE,
+		SCALE_FSR2,
+		SCALE_MFX,
+		SCALE_DLSS,
+	};
+	// Own cross-stage values and resource references, never stack captures or
+	// copies of RenderDataRD/RenderSceneDataRD. Regional passes reuse the first
+	// view's render lists and keep separate per-view history and framebuffer state.
+	struct ScenePassContext {
+		static constexpr int TEXTURE_MULTISAMPLES[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
+
+		Ref<RenderSceneBuffersRD> rb;
+		Ref<RenderBufferDataForwardClustered> rb_data;
+		bool is_reflection_probe = false;
+		bool is_multiview = false;
+		bool ce_needs_motion_vectors = false;
+		bool ce_needs_normal_roughness = false;
+		bool using_taa = false;
+		bool using_upscaling = false;
+		Size2i screen_size;
+		RID color_framebuffer;
+		RID color_only_framebuffer;
+		RendererRD::MaterialStorage::Samplers samplers;
+		uint32_t color_pass_flags = 0;
+		bool using_separate_specular = false;
+		bool using_ssr = false;
+		bool using_sdfgi = false;
+		bool using_voxelgi = false;
+		bool reverse_cull = false;
+		bool using_ssil = false;
+		bool using_motion_pass = false;
+		bool using_sss = false;
+		RID radiance_texture;
+		bool draw_sky = false;
+		bool draw_sky_fog_only = false;
+		float sky_luminance_multiplier = 1.0f;
+		float sky_brightness_multiplier = 1.0f;
+		Color clear_color;
+		bool load_color = false;
+		RSE::ViewportMSAA msaa = RSE::VIEWPORT_MSAA_DISABLED;
+		bool use_msaa = false;
+		bool ce_pre_opaque_resolved_color = false;
+		bool ce_post_opaque_resolved_color = false;
+		bool ce_pre_transparent_resolved_color = false;
+		bool ce_pre_opaque_resolved_depth = false;
+		bool ce_post_opaque_resolved_depth = false;
+		bool ce_pre_transparent_resolved_depth = false;
+		bool debug_voxelgis = false;
+		bool debug_sdfgi_probes = false;
+		bool depth_pre_pass = false;
+		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
+		bool using_ssao = false;
+		bool using_sscs = false;
+		bool fg_motion = false;
+		SceneScaleType scale_type = SCALE_NONE;
+		bool regional = false;
+		Ref<HybridPiPAttempt> scope_attempt;
+		HybridPiPAttempt::Resolve scope_region = HybridPiPAttempt::BACKGROUND;
+		bool reset_history = false;
+	};
+	bool _prepare_scene_depth(RenderDataRD *p_render_data, const Color &p_default_bg_color, ScenePassContext &r_context, bool p_reuse_scene = false, const Ref<RenderSceneBuffersRD> &p_parent_buffers = Ref<RenderSceneBuffersRD>(), bool p_split_motion = true);
+	void _render_scene_pre_opaque(RenderDataRD *p_render_data, ScenePassContext &r_context);
+	void _render_scene_color(RenderDataRD *p_render_data, const Color &p_default_bg_color, ScenePassContext &r_context);
+	void _render_scene_present(RenderDataRD *p_render_data, const ScenePassContext &p_context);
+
+	/* HybridPiP routing and per-view resources (render_hybrid_pip.cpp) */
+	enum class SceneRoute {
+		UNIFORM,
+		RESET_UNIFORM_HISTORY,
+		PRESENTED,
+	};
+	SceneRoute _route_hybrid_pip(RenderDataRD *p_render_data, const Color &p_default_bg_color);
+	void _free_hybrid_pip();
+	class HybridPiPData;
+	RendererRD::HybridPiP *hybrid_compositor = nullptr;
+#ifdef RB_SCOPE_AMD_GI_BATCH
+	RendererRD::AMDGI *hybrid_gi = nullptr;
+#endif
+	void _hybrid_region_data(RenderDataRD *p_parent, HybridPiPData &p_data, uint32_t p_region, const RendererRD::HybridPiPRegion &p_current, const RendererRD::HybridPiPRegion &p_previous);
+	RID _hybrid_depth_fb(const Ref<RenderBufferDataForwardClustered> &p_forward, bool p_motion);
+	void _pre_opaque_contact_region(RenderDataRD *p_region, RenderDataRD *p_parent, bool p_enabled);
+	bool _prepare_hybrid_resources(RenderDataRD *p_render_data, HybridPiPData &p_data, const RendererRD::HybridPiPLayout &p_layout, Size2i p_native_target, int p_native_aa, int p_background_mode);
+	const char *_hybrid_view_rejection(RenderDataRD *p_render_data);
+	bool _render_hybrid_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color);
+
+	void _pre_opaque_render_shadow_maps(RenderDataRD *p_render_data, const PreOpaqueView &p_view, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
+	void _pre_opaque_render_screen_effects(RenderDataRD *p_render_data, const PreOpaqueView &p_view, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, const RID *p_normal_roughness_slices);
+	void _pre_opaque_prepare_lighting(RenderDataRD *p_render_data, const PreOpaqueView &p_view);
 	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
 
