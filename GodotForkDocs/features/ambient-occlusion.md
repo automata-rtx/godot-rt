@@ -19,7 +19,7 @@ The Environment enum and project setting use different numbers. Prefer the named
 | `SSAO_METHOD_SCREEN_SPACE` (1) | Forces standard SSAO. |
 | `SSAO_METHOD_GROUND_TRUTH` (2) | Requests Ground Truth. Orthographic and multiview use standard SSAO. |
 
-New projects default to standard SSAO. Existing fork settings keep their keys. For a live comparison, switch the method on the same Environment under the same lighting. Allow first-use shader setup before timing.
+New projects default to standard SSAO. When a level shares its Environment across views, duplicate the resource before making a camera-specific override. Switching the global method only affects environments set to Default. Existing fork settings keep their keys. For a live comparison, switch the method on the same Environment under the same lighting. Allow first-use shader setup before timing.
 
 ## Tune only if needed
 
