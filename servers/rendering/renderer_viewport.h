@@ -68,10 +68,9 @@ public:
 		bool fsr_enabled = false;
 		uint32_t jitter_phase_count = 0;
 		RSE::ViewportUpdateMode update_mode = RSE::VIEWPORT_UPDATE_WHEN_VISIBLE;
-		// What the caller last asked for. `update_mode` stops describing the viewport the moment
-		// it has drawn once, because the draw overwrites it with UPDATE_DISABLED, so nothing
-		// durable can be decided from it.
-		RSE::ViewportUpdateMode requested_update_mode = RSE::VIEWPORT_UPDATE_WHEN_VISIBLE;
+		// Retain the last drawable mode while paused, including the automatic
+		// switch to UPDATE_DISABLED after a one-shot draw.
+		bool single_frame = false;
 		bool warned_no_frame_history = false;
 		RID render_target;
 		RID render_target_texture;
@@ -219,6 +218,7 @@ public:
 
 	int num_viewports_with_motion_vectors = 0;
 	RID frame_generation_target;
+	RID frame_generation_viewport;
 	bool extra_motion_view = false;
 	bool reset_temporal_history = false;
 
@@ -228,6 +228,10 @@ private:
 public:
 	// Only one unscaled view of one game window can own the presentation hook.
 	void prepare_frame_generation(bool p_enabled);
+	Ref<RenderSceneBuffers> get_frame_generation_owner() const {
+		const Viewport *view = frame_generation_viewport.is_valid() ? viewport_owner.get_or_null(frame_generation_viewport) : nullptr;
+		return view ? view->render_buffers : Ref<RenderSceneBuffers>();
+	}
 	bool is_frame_generation_target(RID p_target) const { return p_target.is_valid() && p_target == frame_generation_target; }
 	bool needs_temporal_reset() const { return reset_temporal_history; }
 
@@ -270,6 +274,8 @@ public:
 	void viewport_set_hybrid_pip_active(RID p_viewport, bool p_active);
 	void viewport_set_hybrid_pip_blur_enabled(RID p_viewport, bool p_enabled);
 	void viewport_set_hybrid_pip_region(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture);
+	void viewport_set_hybrid_pip_mask_geometry(RID p_viewport, const PackedVector3Array &p_lens, const PackedVector3Array &p_housing);
+	void viewport_set_hybrid_pip_mask_transform(RID p_viewport, const Transform3D &p_mask_to_view);
 	void viewport_set_hybrid_pip_optic_pose(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture, const Vector2 &p_source_offset, const Vector3 &p_eye_box);
 	Dictionary viewport_get_hybrid_pip_status(RID p_viewport) const;
 	void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale);

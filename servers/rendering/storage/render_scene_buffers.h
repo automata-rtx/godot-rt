@@ -145,6 +145,10 @@ public:
 		Size2i native_capacity;
 		Rect2 native_region;
 		PackedVector2Array aperture;
+		PackedVector3Array mask_lens;
+		PackedVector3Array mask_housing;
+		Transform3D mask_to_view;
+		uint64_t mask_revision = 0;
 		Vector2 source_offset;
 		Vector3 eye_box;
 		uint64_t preparation_generation = 0;

@@ -121,6 +121,14 @@ protected:
 	RendererRD::DLSSFrameGeneration frame_generation;
 	bool capture_ui_alpha = false;
 	bool frame_generation_requested = false;
+	// Per-draw only. Never consume a regional texture left by an earlier frame.
+	struct FrameGenerationGuides {
+		RID depth;
+		RID velocity;
+		bool regional = false;
+		bool reset = false;
+	} frame_generation_guides;
+	Ref<RenderSceneBuffersRD> frame_generation_owner;
 	// Runs once the frame's 3D image is in the render target and before anything is drawn over
 	// it, which is the only moment a hudless copy can be taken.
 	void _process_frame_generation(const Ref<RenderSceneBuffersRD> &p_render_buffers, const RenderSceneDataRD *p_scene_data, RID p_reflection_probe);

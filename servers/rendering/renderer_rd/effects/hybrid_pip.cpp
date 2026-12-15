@@ -47,9 +47,24 @@ HybridPiP::HybridPiP() {
 	modes.push_back("\n#define MODE_BLUR\n");
 	modes.push_back("\n#define MODE_DOWNSAMPLE\n");
 	modes.push_back("\n#define MODE_BACKGROUND_FXAA\n");
+#ifdef STREAMLINE_ENABLED
+	modes.push_back("\n#define MODE_FRAME_GENERATION\n");
+#endif
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	for (uint32_t mode = 0; mode < MODE_COUNT; mode++) {
+#ifdef STREAMLINE_ENABLED
+		if (mode == MODE_FRAME_GENERATION) {
+			// Missing support for an optional output must not break ordinary ADS.
+			if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R16G16_SFLOAT, usage)) {
+				RID compiled = shader.version_get_shader(shader_version, mode);
+				if (compiled.is_valid()) {
+					pipelines[mode] = rd->compute_pipeline_create(compiled);
+				}
+			}
+			continue;
+		}
+#endif
 		RID compiled = shader.version_get_shader(shader_version, mode);
 		if (compiled.is_null()) {
 			return;
@@ -69,6 +84,9 @@ HybridPiP::~HybridPiP() {
 }
 
 HybridPiP::HybridPiPViewData::~HybridPiPViewData() {
+#ifdef STREAMLINE_ENABLED
+	release_guides();
+#endif
 	if (aperture_uniform.is_valid()) {
 		RD::get_singleton()->free_rid(aperture_uniform);
 	}
@@ -161,6 +179,13 @@ bool HybridPiP::render(const Ref<HybridPiPViewData> &p_data, const Inputs &p_inp
 	}
 	const Rect2i aperture_coverage = lens_only ? p_settings.lens_only_coverage : p_layout.protected_rect;
 	ApertureUniform aperture = {};
+	const bool masked = p_settings.visibility.is_valid() && p_settings.visibility_rect.has_area();
+	if (masked) {
+		for (int i = 0; i < 2; i++) {
+			aperture.visibility_rect[i] = p_settings.visibility_rect.position[i];
+			aperture.visibility_rect[i + 2] = p_settings.visibility_rect.size[i];
+		}
+	}
 	aperture.eye_box[0] = p_settings.eye_box.x;
 	aperture.eye_box[1] = p_settings.eye_box.y;
 	aperture.eye_box[2] = p_settings.eye_box.z;
@@ -333,14 +358,16 @@ bool HybridPiP::render(const Ref<HybridPiPViewData> &p_data, const Inputs &p_inp
 	compose_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_outputs.composed_color));
 	compose_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_outputs.composed_depth));
 	compose_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6, p_data->aperture_uniform));
+	compose_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>{ nearest, masked ? p_settings.visibility : p_inputs.background_depth }));
 	LocalVector<RD::Uniform> blur_uniforms;
 	blur_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>{ trilinear, p_outputs.color_pyramid }));
 	blur_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>{ nearest, p_outputs.composed_depth }));
 	blur_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_outputs.blurred_color));
 	blur_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 3, p_data->aperture_uniform));
+	blur_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>{ nearest, masked ? p_settings.visibility : p_outputs.composed_depth }));
 	RID compose_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, MODE_COMPOSE), 0, compose_uniforms);
 	RID blur_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, MODE_BLUR), 0, blur_uniforms);
-	if (compose_set.is_null() || blur_set.is_null() || rd->buffer_update(p_data->aperture_uniform, 0, sizeof(aperture.eye_box) + sizeof(aperture.vertices), &aperture) != OK) {
+	if (compose_set.is_null() || blur_set.is_null() || rd->buffer_update(p_data->aperture_uniform, 0, offsetof(ApertureUniform, disk), &aperture) != OK) {
 		return false;
 	}
 	LocalVector<RID> downsample_sets;
@@ -379,5 +406,124 @@ bool HybridPiP::render(const Ref<HybridPiPViewData> &p_data, const Inputs &p_inp
 	rd->compute_list_dispatch_threads(list, p_layout.output_size.x, p_layout.output_size.y, 1);
 	rd->compute_list_end();
 	p_data->pyramid_warmed = true;
+#ifdef STREAMLINE_ENABLED
+	// Use the exact integer translation chosen by color composition, including
+	// asymmetric crops and a lens whose displayed footprint exceeds its crop.
+	GuidePushConstant &mapping = p_data->mapping;
+	p_data->guide_mask = masked ? p_settings.visibility : RID();
+	for (int i = 0; i < 2; i++) {
+		mapping.output_size[i] = compose.output_size[i];
+		mapping.crop_position[i] = compose.crop_position[i];
+		mapping.crop_size[i] = compose.crop_size[i];
+		mapping.protected_position[i] = compose.protected_position[i];
+		mapping.protected_size[i] = compose.protected_size[i];
+		mapping.native_color_size[i] = compose.native_color_size[i];
+		mapping.source_offset[i] = compose.source_offset[i];
+		mapping.lens_center[i] = compose.lens_center[i];
+	}
+	mapping.lens_radius = compose.lens_radius;
+	mapping.lens_vertex_count = compose.lens_vertex_count;
+	mapping.lens_only = compose.lens_only;
+#endif
 	return true;
 }
+
+#ifdef STREAMLINE_ENABLED
+void HybridPiP::HybridPiPViewData::release_guides() {
+	for (RID texture : { guide_depth, guide_motion }) {
+		if (texture.is_valid()) {
+			RD::get_singleton()->free_rid(texture);
+		}
+	}
+	guide_depth = RID();
+	guide_motion = RID();
+	guide_size = Size2i();
+}
+
+bool HybridPiP::compose_guides(const Ref<HybridPiPViewData> &p_data, const GuideSource &p_background, const GuideSource *p_native,
+		const Size2i &p_size, bool p_reset, RID &r_depth, RID &r_motion) {
+	if (!valid || pipelines[MODE_FRAME_GENERATION].is_null() || p_data.is_null() || p_size.x <= 0 || p_size.y <= 0) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+	const GuideSource &inner = p_native ? *p_native : p_background;
+	for (const GuideSource *source : { &p_background, &inner }) {
+		if (source->size.x <= 0 || source->size.y <= 0 || !source->jitter_pixels.is_finite()) {
+			return false;
+		}
+		for (RID texture : { source->depth, source->motion }) {
+			if (texture.is_null() || !rd->texture_is_valid(texture)) {
+				return false;
+			}
+			const RD::TextureFormat format = rd->texture_get_format(texture);
+			if (format.texture_type != RD::TEXTURE_TYPE_2D || format.samples != RD::TEXTURE_SAMPLES_1 ||
+					format.width < uint32_t(source->size.x) || format.height < uint32_t(source->size.y) ||
+					!(format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT)) {
+				return false;
+			}
+		}
+	}
+
+	// Keep the ordinary SR input dimensions through ADS. The lens and background
+	// can both be smaller or larger than this grid, independently on either axis.
+	if (p_data->guide_size != p_size) {
+		p_data->release_guides();
+		RD::TextureFormat format;
+		format.width = p_size.x;
+		format.height = p_size.y;
+		format.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		format.format = RD::DATA_FORMAT_R32_SFLOAT;
+		p_data->guide_depth = rd->texture_create(format, RD::TextureView());
+		format.format = RD::DATA_FORMAT_R16G16_SFLOAT;
+		p_data->guide_motion = rd->texture_create(format, RD::TextureView());
+		if (p_data->guide_depth.is_null() || p_data->guide_motion.is_null()) {
+			p_data->release_guides();
+			return false;
+		}
+		rd->set_resource_name(p_data->guide_depth, "HybridPiP FG depth");
+		rd->set_resource_name(p_data->guide_motion, "HybridPiP FG motion");
+		p_data->guide_size = p_size;
+	}
+
+	GuidePushConstant params = p_native ? p_data->mapping : GuidePushConstant();
+	const Point2i crop(params.crop_position[0], params.crop_position[1]);
+	const Point2i lens = crop - Point2i(params.source_offset[0], params.source_offset[1]);
+	for (int i = 0; i < 2; i++) {
+		if (!p_native) {
+			params.output_size[i] = p_background.size[i];
+		}
+		params.background_depth_size[i] = p_background.size[i];
+		params.native_depth_size[i] = inner.size[i];
+		params.background_jitter[i] = p_background.jitter_pixels[i];
+		params.native_jitter[i] = inner.jitter_pixels[i];
+		params.crop_delta[i] = p_reset ? 0 : p_data->previous_crop[i] - crop[i];
+		params.lens_delta[i] = p_reset ? 0 : p_data->previous_lens[i] - lens[i];
+	}
+
+	const RID nearest = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	LocalVector<RD::Uniform> bindings;
+	const RID inputs[] = { p_background.depth, p_background.motion, inner.depth, inner.motion };
+	for (uint32_t i = 0; i < 4; i++) {
+		bindings.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, i, Vector<RID>{ nearest, inputs[i] }));
+	}
+	bindings.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_data->guide_depth));
+	bindings.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_data->guide_motion));
+	bindings.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 6, p_data->aperture_uniform));
+	bindings.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>{ nearest, p_native && p_data->guide_mask.is_valid() ? p_data->guide_mask : p_background.depth }));
+	RID set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, MODE_FRAME_GENERATION), 0, bindings);
+	if (set.is_null()) {
+		return false;
+	}
+	RD::ComputeListID list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, pipelines[MODE_FRAME_GENERATION]);
+	rd->compute_list_bind_uniform_set(list, set, 0);
+	rd->compute_list_set_push_constant(list, &params, sizeof(params));
+	rd->compute_list_dispatch_threads(list, p_size.x, p_size.y, 1);
+	rd->compute_list_end();
+	p_data->previous_crop = crop;
+	p_data->previous_lens = lens;
+	r_depth = p_data->guide_depth;
+	r_motion = p_data->guide_motion;
+	return true;
+}
+#endif

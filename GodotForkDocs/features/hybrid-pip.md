@@ -6,7 +6,7 @@ One logical perspective camera renders the background and a separately sized inn
 
 Use a fork editor and matching export template built with the resident HybridPiP implementation. A game script can configure this renderer at runtime. Adding a sight, changing its dimensions or tuning zoom needs no engine rebuild once the binary contains the feature. Check the **running executable**, including exports, with `RenderingServer.has_method(&"viewport_prepare_resident_hybrid_pip")`. On older binaries keep ordinary FOV-based ADS. The binding alone cannot confirm hardware or scene support.
 
-The magnified DLSS path requires Windows Vulkan Forward+, a single perspective view and working [Streamline DLSS Super Resolution](dlss.md). The standalone HybridPiP branch can render without the separate lighting branches. In the combined lighting build, the AMD GI adapter requires ready pipelines and a GPU supporting its regional batch. The dedicated compositor parent runs at native output size with its own AA/VRS configuration. Hip-fire can use the player's normal DLSS, FSR or other viewport settings. Frame generation is suspended for the resident regional draw and can resume automatically in the ordinary view. The two projections cannot provide a single reliable depth and motion image for interpolation. Standard canvas UI is drawn once after the final composite.
+The magnified DLSS path requires Windows Vulkan Forward+, a single perspective view and working [Streamline DLSS Super Resolution](dlss.md). The standalone HybridPiP branch can render without the separate lighting branches. In the combined lighting build, the AMD GI adapter requires ready pipelines and a GPU supporting its regional batch. The dedicated compositor parent runs at native output size with its own AA/VRS configuration. Hip-fire can use the player's normal DLSS, FSR or other viewport settings. Experimental frame generation follows the player’s [DLSS settings](dlss.md) while scoped. Leave it enabled across aim transitions. The renderer resets interpolation history on a view change, so a transition can skip a generated frame. Standard canvas UI is drawn once after the final composite.
 
 ## Resource lifetime for a scoped weapon
 
@@ -48,6 +48,21 @@ The overrides above are **process-wide**. Save the previous values once when tak
 Build the square in **final 3D output pixels** using `viewport_get_hybrid_pip_status(view)["viewport_size"]`. Keep its side fixed as it moves. Snap its origin to integer pixels. The sandbox insets the rectangle by 0.125 pixel on each edge before normalization so outward floor/ceil rounding recovers the intended side. Divide positions and extents independently by output width and height. A zero-sized viewport must wait for a valid resize.
 
 Supply 3–16 ordered vertices of the projected, convex glass opening. The compositor uses their mean as the glass center and default sampling axis and their farthest distance as the circle radius, then clips to the polygon with a one-pixel edge. For a round lens use evenly spaced vertices. In lens-only mode the axis must lie inside the input rectangle and the *reconstructed* footprint must cover all visible glass. The lower-resolution region can draw the housing. A sight with a large or off-center lens may need a larger input or a different placement. Leave an actual unobstructed optical bore in the sight art. The compositor samples scene color including visible foreground geometry.
+
+### Optional mesh visibility mask
+
+For irregular glass or a partially obstructing rim, register two triangle lists in the same local coordinates. Use a mask-only glass mesh and the opaque parts that can cover it. Leave the mask-only mesh out of the normal scene draw. The visible housing still uses its ordinary materials. Cache these arrays when equipping the optic.
+
+```gdscript
+var rid := get_viewport().get_viewport_rid()
+if RenderingServer.has_method(&"viewport_set_hybrid_pip_mask_geometry"):
+    RenderingServer.call(&"viewport_set_hybrid_pip_mask_geometry", rid, lens_mesh.get_faces(), housing_mesh.get_faces())
+    RenderingServer.call(&"viewport_set_hybrid_pip_mask_transform", rid, camera.get_camera_transform().affine_inverse() * optic.global_transform)
+```
+
+Update just the transform with the visible pose each frame. Bake any different child transforms into the vertices first. Use an empty housing array if unnecessary. Send two empty arrays for polygon fallback. Disabling the feature clears registration. Keep the existing aperture as the alignment and fallback reference. Its shape no longer clips the visible glass when the mask is active. The reconstructed image must still cover the opening.
+
+`geometry_mask` reports whether the pass was used. `mask_rect` is the allocation in output pixels, including spare room for movement. Only submitted triangles can occlude this mask. It ignores material opacity, shader displacement and unrelated scene geometry. A hole in the glass mesh or a nearer housing triangle blocks magnification. The same mask selects depth, motion and the clear area of the blur.
 
 ### Optional moving eyepiece
 
@@ -96,6 +111,8 @@ outside it receive the same depth-based treatment. Canvas UI remains at output
 resolution; signs and other UI drawn as 3D geometry follow their region's resolution.
 
 ## Compatibility and limits
+
+On Windows Vulkan, a nonzero `frame_generation_guide_size` in the status means the renderer prepared combined depth and motion for this draw. Verify actual generated frames with a presentation counter. External velocity overrides are incompatible with regional frame generation.
 
 Resident requests report `resident_state` as `idle`, `warming`, `active` or `fallback`. A known incompatibility, failed regional DLSS submission or five seconds of unconfirmed warm-up latches fallback. The next eligible camera draw uses the ordinary viewport and player upscaler. The detecting frame can already be recorded. The game owns weapon visibility and ordinary FOV ADS. Stop a loading warm-up on either active or fallback. Each requested DLSS region must successfully submit before the attempt reports active. This is a driver submission result, not a GPU completion fence.
 

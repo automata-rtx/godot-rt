@@ -567,6 +567,8 @@ public:
 	virtual void viewport_set_hybrid_pip_active(RID p_viewport, bool p_active) = 0;
 	virtual void viewport_set_hybrid_pip_blur_enabled(RID p_viewport, bool p_enabled) = 0;
 	virtual void viewport_set_hybrid_pip_region(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture) = 0;
+	virtual void viewport_set_hybrid_pip_mask_geometry(RID p_viewport, const PackedVector3Array &p_lens, const PackedVector3Array &p_housing) = 0;
+	virtual void viewport_set_hybrid_pip_mask_transform(RID p_viewport, const Transform3D &p_mask_to_view) = 0;
 	virtual void viewport_set_hybrid_pip_optic_pose(RID p_viewport, const Rect2 &p_native_region, const PackedVector2Array &p_aperture, const Vector2 &p_source_offset, const Vector3 &p_eye_box) = 0;
 	virtual Dictionary viewport_get_hybrid_pip_status(RID p_viewport) const = 0;
 	virtual void viewport_set_scaling_3d_scale(RID p_viewport, float p_scaling_3d_scale) = 0;

@@ -137,6 +137,7 @@ Vector<RendererViewport::Viewport *> RendererViewport::_sort_active_viewports() 
 
 void RendererViewport::prepare_frame_generation(bool p_enabled) {
 	frame_generation_target = RID();
+	frame_generation_viewport = RID();
 	extra_motion_view = false;
 	if (!p_enabled) {
 		return;
@@ -157,12 +158,9 @@ void RendererViewport::prepare_frame_generation(bool p_enabled) {
 		return;
 	}
 	frame_generation_target = candidate->render_target;
+	frame_generation_viewport = candidate->self;
 	// Mesh storage, MultiMesh and particles need previous transforms even with no AA.
 	extra_motion_view = !_viewport_requires_motion_vectors(candidate);
-}
-
-static bool _update_mode_has_frame_history(RSE::ViewportUpdateMode p_mode) {
-	return p_mode != RSE::VIEWPORT_UPDATE_ONCE && p_mode != RSE::VIEWPORT_UPDATE_DISABLED;
 }
 
 void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
@@ -228,25 +226,9 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 #endif
 			}
 
-			// A temporal upscaler reconstructs detail by accumulating jittered frames and
-			// reprojecting the previous one. A viewport that draws once and then stops has no
-			// previous frame and never will, so every one of them runs on absent history: the
-			// first frame is all it gets, and it is the frame being read back. That is a
-			// disocclusion everywhere, which shows up as invented pixels along silhouettes.
-			//
-			// Falling back to bilinear rather than to another upscaler, because the ladder's usual
-			// destination -- FSR 2 -- is temporal too and has exactly the same problem.
-			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL &&
-					!_update_mode_has_frame_history(p_viewport->requested_update_mode)) {
-				// WARN_PRINT_ONCE suppresses by call site, so with several bake viewports it would
-				// name whichever RID reached here first and demote the rest in silence. Dedupe on
-				// the viewport instead.
-				if (!p_viewport->warned_no_frame_history) {
-					p_viewport->warned_no_frame_history = true;
-					WARN_PRINT(vformat("Temporal 3D scaling needs a viewport that keeps drawing, and this one is set to update %s, so it has no frame history to reconstruct from. Falling back to bilinear scaling. (Viewport RID %d.)",
-							p_viewport->requested_update_mode == RSE::VIEWPORT_UPDATE_ONCE ? "once" : "never",
-							int64_t(p_viewport->self.get_id())));
-				}
+			// A one-shot capture cannot accumulate jittered frames. Even the
+			// usual DLSS fallback (FSR 2) needs history, so use spatial scaling.
+			if (p_viewport->single_frame && scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			}
@@ -415,6 +397,13 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 void RendererViewport::_draw_3d(Viewport *p_viewport) {
 #ifndef _3D_DISABLED
 	RENDER_TIMESTAMP("> Render 3D Scene");
+	// Report an actual one-shot 3D draw, not transient setup or teardown.
+	if (p_viewport->single_frame && !p_viewport->warned_no_frame_history &&
+			RSE::scaling_3d_mode_type(p_viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL &&
+			p_viewport->effective_scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR) {
+		p_viewport->warned_no_frame_history = true;
+		WARN_PRINT(vformat("One-shot 3D rendering uses bilinear scaling because temporal upscaling needs multiple frames. Use a continuous update mode for temporal upscaling. (Viewport RID %d.)", int64_t(p_viewport->self.get_id())));
+	}
 	_update_hybrid_pip_motion(p_viewport);
 
 	if (p_viewport->use_occlusion_culling) {
@@ -1344,19 +1333,20 @@ void RendererViewport::viewport_set_update_mode(RID p_viewport, RSE::ViewportUpd
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
-	const bool had_history = _update_mode_has_frame_history(viewport->requested_update_mode);
 	viewport->update_mode = p_mode;
-	viewport->requested_update_mode = p_mode;
+	// Pausing or closing a window does not request a new frame. Keep its
+	// configuration intact. _draw_3d resets stale history after a frame gap.
+	if (p_mode == RSE::VIEWPORT_UPDATE_DISABLED) {
+		return;
+	}
 
-	// Whether a temporal upscaler may run here is decided in `_configure_3d_render_buffers`, and
-	// until now this was the only input to that decision with no reconfigure behind it -- so a
-	// viewport that was sized first and set to draw once second kept whatever upscaler it had been
-	// given. Reconfiguring only when the classification flips keeps a bake from reallocating every
-	// time it re-arms UPDATE_ONCE. The post-draw flip to UPDATE_DISABLED deliberately does not come
-	// through here, and writes `update_mode` directly, for the same reason.
-	if (_update_mode_has_frame_history(p_mode) != had_history) {
+	const bool single_frame = p_mode == RSE::VIEWPORT_UPDATE_ONCE;
+	if (single_frame != viewport->single_frame) {
+		viewport->single_frame = single_frame;
 		viewport->warned_no_frame_history = false;
-		_configure_3d_render_buffers(viewport);
+		if (RSE::scaling_3d_mode_type(viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
+			_configure_3d_render_buffers(viewport);
+		}
 	}
 }
 

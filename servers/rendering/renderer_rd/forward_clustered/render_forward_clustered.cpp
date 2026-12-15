@@ -2755,9 +2755,9 @@ void RenderForwardClustered::_render_scene_color(RenderDataRD *p_render_data, co
 				params.output = rb->get_upscaled_texture(v);
 				params.z_near = p_render_data->scene_data->z_near;
 				params.z_far = p_render_data->scene_data->z_far;
-				// FSR2 consumes radians directly. Preserve upstream handling
-				// outside the cropped camera path.
-				params.fovy = r_context.regional ? RendererRD::HybridPiPRegion::vertical_fov_radians(p_render_data->scene_data->cam_projection) : fovy;
+				// FSR2 takes radians. Projection::get_fovy returns degrees, while
+				// the asymmetric regional frustum already supplies radians.
+				params.fovy = r_context.regional ? RendererRD::HybridPiPRegion::vertical_fov_radians(p_render_data->scene_data->cam_projection) : Math::deg_to_rad(fovy);
 				params.jitter = jitter;
 				params.delta_time = float(time_step);
 				params.reset_accumulation = r_context.reset_history;

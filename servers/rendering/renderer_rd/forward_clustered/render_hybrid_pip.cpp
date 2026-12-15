@@ -31,6 +31,7 @@
 #include "core/config/project_settings.h"
 #include "servers/rendering/render_jitter.h"
 #include "servers/rendering/renderer_rd/effects/hybrid_pip.h"
+#include "servers/rendering/renderer_rd/effects/hybrid_pip_mask.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -68,9 +69,12 @@ public:
 	Vector<Vector2> aperture;
 	RendererRD::HybridPiPLayout previous_layout;
 	RendererRD::HybridPiP::Outputs outputs;
+	RendererRD::HybridPiPMask mask;
 	Size2i output_size;
 	Size2i native_capacity;
 	uint64_t preparation_generation = 0;
+	uint64_t last_mask_revision = 0;
+	bool last_geometry_mask = false;
 	uint64_t last_frame[3] = {};
 	bool composition_warmed = false;
 	bool screen_effects_warmed = false;
@@ -164,6 +168,7 @@ void RenderForwardClustered::HybridPiPData::free_data() {
 	compositor.unref();
 	aperture.clear();
 	outputs = RendererRD::HybridPiP::Outputs();
+	mask.clear();
 	previous_layout = RendererRD::HybridPiPLayout();
 	output_size = Size2i();
 	native_capacity = Size2i();
@@ -279,6 +284,10 @@ bool RenderForwardClustered::_prepare_hybrid_resources(RenderDataRD *p_render_da
 	const auto native_scaling = p_native_aa == HYBRID_AA_DLAA ? RSE::VIEWPORT_SCALING_3D_MODE_DLSS : (p_native_aa == HYBRID_AA_FSR2_NATIVE ? RSE::VIEWPORT_SCALING_3D_MODE_FSR2 : RSE::VIEWPORT_SCALING_3D_MODE_OFF);
 	const bool native_taa = p_native_aa == HYBRID_AA_TAA || (native_scaling == RSE::VIEWPORT_SCALING_3D_MODE_OFF && parent->get_use_taa());
 	const bool background_dlss = p_background_mode == HYBRID_BACKGROUND_DLSS;
+	bool force_motion = parent->get_use_taa();
+#ifdef STREAMLINE_ENABLED
+	force_motion |= frame_generation_requested;
+#endif
 	const auto background_scaling = background_dlss ? RSE::VIEWPORT_SCALING_3D_MODE_DLSS : RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 	const bool background_changed = p_data.regions[0].is_valid() && (p_data.regions[0]->get_scaling_3d_mode() != background_scaling || p_data.regions[0]->get_internal_size() != p_layout.background.render_size);
 	const bool temporal_changed = p_data.regions[1].is_valid() && (p_data.regions[1]->get_scaling_3d_mode() != native_scaling || p_data.regions[1]->get_use_taa() != native_taa);
@@ -341,7 +350,7 @@ bool RenderForwardClustered::_prepare_hybrid_resources(RenderDataRD *p_render_da
 			p_data.regions[i]->set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering(parent_samplers.anisotropic_filtering_level));
 		}
 		Ref<RenderBufferDataForwardClustered> forward = p_data.regions[i]->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
-		const bool need_motion = (i == 1 && p_native_aa >= HYBRID_AA_TAA) || (i == 0 && background_dlss) || parent->get_use_taa();
+		const bool need_motion = (i == 1 && p_native_aa >= HYBRID_AA_TAA) || (i == 0 && background_dlss) || force_motion;
 		if (forward.is_null() || _hybrid_depth_fb(forward, need_motion).is_null()) {
 			return false;
 		}
@@ -364,7 +373,7 @@ bool RenderForwardClustered::_prepare_hybrid_resources(RenderDataRD *p_render_da
 			for (Color &color : clear_colors) {
 				color = Color(0, 0, 0, 0);
 			}
-			RD::get_singleton()->draw_list_begin(_hybrid_depth_fb(forward, (i == 1 && p_native_aa >= HYBRID_AA_TAA) || (i == 0 && background_dlss) || parent->get_use_taa()), RD::DRAW_CLEAR_ALL, clear_colors, 0.0f);
+			RD::get_singleton()->draw_list_begin(_hybrid_depth_fb(forward, (i == 1 && p_native_aa >= HYBRID_AA_TAA) || (i == 0 && background_dlss) || force_motion), RD::DRAW_CLEAR_ALL, clear_colors, 0.0f);
 			RD::get_singleton()->draw_list_end();
 		}
 		inputs.background_color = p_data.regions[0]->get_internal_texture();
@@ -395,6 +404,11 @@ const char *RenderForwardClustered::_hybrid_view_rejection(RenderDataRD *p_rende
 	if (parent->get_internal_size() != parent->get_target_size() || parent->get_scaling_3d_mode() != RSE::VIEWPORT_SCALING_3D_MODE_OFF || parent->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED || parent->get_vrs_mode() != RSE::VIEWPORT_VRS_DISABLED) {
 		return "requires_native_scale_no_msaa_vrs_or_upscaler";
 	}
+#ifdef STREAMLINE_ENABLED
+	if (frame_generation_requested && RendererRD::TextureStorage::get_singleton()->render_target_get_override_velocity(parent->get_render_target()).is_valid()) {
+		return "external_velocity_requires_uniform_rendering";
+	}
+#endif
 	if (RendererRD::TextureStorage::get_singleton()->render_target_get_override_depth(parent->get_render_target()).is_valid()) {
 		return "external_depth_requires_uniform_rendering";
 	}
@@ -416,11 +430,6 @@ const char *RenderForwardClustered::_hybrid_view_rejection(RenderDataRD *p_rende
 	if (p_render_data->camera_attributes.is_valid() && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
 		return "auto_exposure_requires_prepared_luminance_parities";
 	}
-#ifdef STREAMLINE_ENABLED
-	if (!parent->get_hybrid_pip_configuration().resident_parent && GLOBAL_GET_CACHED(bool, "rendering/streamline/frame_generation")) {
-		return "frame_generation_requires_uniform_depth_and_motion";
-	}
-#endif
 	if (p_render_data->environment.is_valid()) {
 		const RID env = p_render_data->environment;
 		const RSE::EnvironmentBG background = environment_get_background(env);
@@ -458,6 +467,7 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	Size2i native_input_size;
 	Size2i native_target_size;
 	Rect2i lens_only_coverage;
+	Rect2i mask_rect;
 	Size2i background_input_size;
 	const int background_mode = ProjectSettings::get_singleton()->get_setting("rendering/hybrid_pip/background_reconstruction", int(HYBRID_BACKGROUND_DEFAULT));
 	bool background_fxaa_applied = false;
@@ -474,6 +484,8 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		result["background_size"] = p_active ? hybrid_half_size(size) : size;
 		result["native_size"] = p_active ? native_rect.size : Size2i();
 		result["native_rect"] = p_active ? native_rect : Rect2i();
+		result["mask_rect"] = p_active ? mask_rect : Rect2i();
+		result["geometry_mask"] = p_active && mask_rect.has_area();
 		result["lens_only"] = p_active && lens_only_coverage.has_area();
 		result["native_target_size"] = p_active ? native_target_size : Size2i();
 		result["native_input_size"] = p_active ? native_input_size : Size2i();
@@ -482,6 +494,9 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		result["background_fxaa"] = p_active && background_fxaa_applied;
 		result["native_aa"] = p_active ? native_aa_applied : int(RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED);
 		result["region_count"] = p_ready ? (p_active ? 2 : 1) : 0;
+#ifdef STREAMLINE_ENABLED
+		result["frame_generation_guide_size"] = frame_generation_guides.depth.is_valid() ? frame_generation_owner->get_internal_size() : Size2i();
+#endif
 #ifdef RB_SCOPE_AMD_GI_BATCH
 		result["gi_frame"] = RendererRD::AMDGI::get_batch_completed_frame(parent);
 #else
@@ -678,6 +693,15 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	// Even an initially active request first completes uniform rendering and
 	// inactive-region preparation, so either subsequent mode has warm resources.
 	const bool active = configuration.active && owner->screen_effects_warmed && !owner->recovering;
+	if (configuration.mask_lens.is_empty()) {
+		owner->mask.clear();
+	} else if (configuration.active) {
+		// Also prime the raster pipeline during the initial uniform warm-up.
+		RENDER_TIMESTAMP("HybridPiP lens visibility");
+		if (!owner->mask.draw(configuration, p_render_data->scene_data->cam_projection, output_size, aperture_coverage, mask_rect)) {
+			WARN_PRINT_ONCE("HybridPiP lens visibility unavailable. Using the aperture polygon.");
+		}
+	}
 	const bool uniform_history = !p_render_data->scene_data->reset_camera_history && owner->last_frame[0] != 0 && owner->last_frame[0] + 1 == frame;
 	const bool background_history = !p_render_data->scene_data->reset_camera_history && owner->last_frame[1] != 0 && owner->last_frame[1] + 1 == frame;
 	const bool native_history = !p_render_data->scene_data->reset_camera_history && owner->last_frame[2] != 0 && owner->last_frame[2] + 1 == frame;
@@ -693,7 +717,11 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		set_region_jitter(owner->scene_data[1], layout.native.render_size, frame, phases, native_history);
 	}
 	Ref<RenderBufferDataForwardClustered> parent_forward = parent->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
-	if (parent_forward.is_null() || _hybrid_depth_fb(parent_forward, parent->get_use_taa()).is_null()) {
+	bool parent_motion = parent->get_use_taa();
+#ifdef STREAMLINE_ENABLED
+	parent_motion |= frame_generation_requested;
+#endif
+	if (parent_forward.is_null() || _hybrid_depth_fb(parent_forward, parent_motion).is_null()) {
 		return decline("uniform_geometry_buffers_unavailable");
 	}
 #ifdef RB_SCOPE_AMD_GI_BATCH
@@ -841,6 +869,10 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 			last = 0;
 		}
 		owner->recovering = true;
+#ifdef STREAMLINE_ENABLED
+		// The held image does not describe this frame's geometry.
+		frame_generation_requested = false;
+#endif
 		if (!owner->produced_parent) {
 			RD::get_singleton()->texture_clear(parent->get_internal_texture(), Color(0, 0, 0, 1), 0, 1, 0, 1);
 		}
@@ -919,7 +951,11 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		}
 		RendererRD::HybridPiP::Settings settings;
 		settings.blur_enabled = configuration.blur_enabled;
-		if (native_target_size != native_rect.size || lens_only) {
+		if (mask_rect.has_area()) {
+			settings.visibility = owner->mask.texture();
+			settings.visibility_rect = mask_rect;
+		}
+		if (native_target_size != native_rect.size || lens_only || (mask_rect.has_area() && magnify_aperture)) {
 			settings.magnify_aperture = magnify_aperture;
 			settings.lens_only_coverage = lens_only_coverage;
 			settings.eye_box = configuration.eye_box;
@@ -933,13 +969,39 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		owner->last_frame[1] = owner->last_frame[2] = frame;
 		owner->previous_layout = layout;
 		owner->produced_parent = true;
-		status(true, true, "ready");
 	} else {
 		owner->last_frame[0] = frame;
 		owner->recovering = false;
 		owner->produced_parent = true;
-		status(true, false, "ready");
 	}
+#ifdef STREAMLINE_ENABLED
+	if (frame_generation_requested) {
+		RendererRD::HybridPiP::GuideSource sources[2];
+		for (uint32_t i = 0; i < active_count; i++) {
+			const Ref<RenderSceneBuffersRD> &buffers = contexts[i].rb;
+			sources[i].size = buffers->get_internal_size();
+			sources[i].depth = buffers->get_depth_texture(0);
+			if (buffers->has_velocity_buffer(false)) {
+				sources[i].motion = buffers->get_velocity_buffer(false, 0);
+			}
+			sources[i].jitter_pixels = active_data[i]->scene_data->taa_jitter * Vector2(sources[i].size) * 0.5f;
+		}
+		frame_generation_guides.regional = active;
+		frame_generation_guides.reset = active ? (contexts[0].reset_history || contexts[1].reset_history) : contexts[0].reset_history;
+		frame_generation_guides.reset |= active && (owner->last_mask_revision != configuration.mask_revision || owner->last_geometry_mask != mask_rect.has_area());
+		// The initial uniform frame primes this same dispatch. A failure may
+		// suppress interpolation, but never the already rendered scope image.
+		RENDER_TIMESTAMP("HybridPiP FG guides");
+		if (!hybrid_compositor->compose_guides(owner->compositor, sources[0], active ? &sources[1] : nullptr,
+					frame_generation_owner->get_internal_size(), frame_generation_guides.reset, frame_generation_guides.depth, frame_generation_guides.velocity)) {
+			frame_generation_requested = false;
+			WARN_PRINT_ONCE("HybridPiP: unavailable depth or motion guides, skipping frame generation.");
+		}
+	}
+#endif
+	owner->last_mask_revision = configuration.mask_revision;
+	owner->last_geometry_mask = mask_rect.has_area();
+	status(true, active, "ready");
 	_render_scene_present(p_render_data, presentation);
 	return true;
 }

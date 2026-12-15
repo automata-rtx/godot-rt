@@ -276,7 +276,9 @@ void DLSSFrameGeneration::present(DLSSEffect &p_effect, RID p_target, const Rect
 	args->camera.z_far = p_params.z_far;
 	args->camera.fov_y = p_params.fov_y;
 	args->camera.aspect = p_params.aspect;
-	args->camera.reset = p_params.reset_accumulation;
+	// Reset interpolation across a projection cut without retiring the FG owner.
+	args->camera.reset = p_params.reset_accumulation || p_params.regional != previous_regional;
+	previous_regional = p_params.regional;
 	args->camera.orthographic = p_params.orthographic;
 
 	const Rect2i internal_rect(Point2i(), p_params.internal_size);

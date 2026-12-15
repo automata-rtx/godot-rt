@@ -8,3 +8,13 @@ Use this directory as a standalone project in a windowed Forward+ Vulkan build. 
 - The fixture defaults to Streamline off. Separately check dual DLSS with a supported runtime, differing inner and outer AA modes, moving optics, switching to and from ordinary upscaling and HUD frame generation. Compare real GPU times and transition spikes with the previous fork on the same scene.
 
 The C++ cases in `tests/servers/rendering/test_hybrid_pip_layout.cpp` cover projection, jitter, sizing, bounds, timeouts and submission receipts. Compiling these cases alone does not run them.
+
+## Scoped frame generation
+
+Use a standalone main window with Reflex and FG enabled. The offscreen fixture alone cannot validate presentation. At 3440×1440 with a 1720×720 ordinary DLSS input, expect `frame_generation_guide_size` to remain 1720×720 while active, including with an 860×360 background and a 360×360 lens reconstructed to 1080×1080. Use the actual supported dimensions in the status when the runtime clamps a request.
+
+Compare a static scene with a moving crop, a camera pan and a moving object crossing the aperture. Check the reticle and HUD separately. Cycle ADS repeatedly, change resolution and toggle FG off/on. Verify generated frames with a presentation counter, stable ownership through ADS, and no interpolation of held frames. Repeat with odd dimensions and non-temporal regional AA.
+
+## Mesh visibility
+
+Compare geometry and polygon modes with a non-convex opening. Include an opaque strip in front of the glass and one behind. Only the front strip should block the magnified image. Move the sight across a pixel boundary, tilt it and resize the window. Check the same cutout in blur and frame generation guides. Confirm that the mask target follows the sight at output pixel density and keeps its allocation on repeated ADS. Clear both arrays and verify polygon fallback. Disable and reprepare to verify cleanup.

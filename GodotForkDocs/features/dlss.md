@@ -17,10 +17,14 @@ Enable `rendering/streamline/enabled` and restart. It defaults off. Set `project
 
 Select **DLSS** as the viewport's 3D scaling mode (`Viewport.SCALING_3D_MODE_DLSS`). Typical scales are 1.0 for DLAA, 0.667 for Quality, 0.58 for Balanced, 0.5 for Performance and 0.333 for Ultra Performance. The runtime can constrain the actual input size. Leave `rendering/anti_aliasing/quality/dlss_preset` on Default. Forward+ falls back to FSR 2 if DLSS is unavailable at configuration time.
 
+For DLSS or FSR 2 on a SubViewport, choose a continuous update mode such as **When Visible** or **Always**. Disabling updates pauses the view without changing its scaling mode. **Once** uses bilinear scaling for a single capture. Returning to continuous updates restores the requested upscaler when available. Check `RenderingServer.viewport_get_effective_scaling_3d_mode(viewport_rid)` after drawing.
+
 ## Live settings under rendering/streamline
 
 - `frame_generation` defaults off. Use a standalone game with one opaque SDR 3D view directly presented to the main window. A 1:1 rectangle is supported. The editor can upscale its 3D view but cannot generate frames. Offscreen SubViewports, XR, split views, HDR output and scaled window blits do not qualify.
 - `hud_mask` defaults on. Standard CanvasLayer and Control UI need no manual masks. The renderer passes a clean scene before UI and requests separate HUD interpolation where it can extract coverage. If custom UI blending or screen-alpha reads look wrong, disable this setting to keep just the clean scene. World-space UI remains part of the scene.
 - `reactive_mask` defaults off. This experimental transparency hint applies to 3D upscaling independently of the HUD.
+
+With [HybridPiP](hybrid-pip.md), FG uses one final image and a combined depth and motion pair. This path is experimental. Check the lens edge in motion before shipping.
 
 A paused SceneTree suspends FG. For loading screens that keep simulating beneath a menu, temporarily set `rendering/streamline/frame_generation` to false and restore the previous value afterward. Use a display-side frame counter to check interpolation. The game's simulation FPS alone cannot verify it.

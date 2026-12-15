@@ -2880,6 +2880,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_hybrid_pip_active", "viewport", "active"), &RenderingServer::viewport_set_hybrid_pip_active);
 	ClassDB::bind_method(D_METHOD("viewport_set_hybrid_pip_blur_enabled", "viewport", "enabled"), &RenderingServer::viewport_set_hybrid_pip_blur_enabled);
 	ClassDB::bind_method(D_METHOD("viewport_set_hybrid_pip_region", "viewport", "native_region", "aperture"), &RenderingServer::viewport_set_hybrid_pip_region);
+	ClassDB::bind_method(D_METHOD("viewport_set_hybrid_pip_mask_geometry", "viewport", "lens", "housing"), &RenderingServer::viewport_set_hybrid_pip_mask_geometry);
+	ClassDB::bind_method(D_METHOD("viewport_set_hybrid_pip_mask_transform", "viewport", "mask_to_view"), &RenderingServer::viewport_set_hybrid_pip_mask_transform);
 	ClassDB::bind_method(D_METHOD("viewport_set_hybrid_pip_optic_pose", "viewport", "native_region", "aperture", "source_offset", "eye_box"), &RenderingServer::viewport_set_hybrid_pip_optic_pose);
 	ClassDB::bind_method(D_METHOD("viewport_get_hybrid_pip_status", "viewport"), &RenderingServer::viewport_get_hybrid_pip_status);
 	ClassDB::bind_method(D_METHOD("viewport_set_scaling_3d_scale", "viewport", "scale"), &RenderingServer::viewport_set_scaling_3d_scale);
