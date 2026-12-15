@@ -34,6 +34,7 @@
 #include "servers/rendering/renderer_rd/effects/bokeh_dof.h"
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/effects/debug_effects.h"
+#include "servers/rendering/renderer_rd/effects/dlss.h"
 #include "servers/rendering/renderer_rd/effects/fsr.h"
 #include "servers/rendering/renderer_rd/effects/luminance.h"
 #include "servers/rendering/renderer_rd/effects/resolve.h"
@@ -144,6 +145,16 @@ protected:
 	void _render_buffers_copy_depth_texture(const RenderDataRD *p_render_data, bool p_use_msaa = false);
 	void _render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa = false);
 	void _post_process_subpass(RID p_source_texture, RID p_framebuffer, const RenderDataRD *p_render_data);
+
+#ifdef STREAMLINE_ENABLED
+	RendererRD::DLSSEffect *dlss_effect = nullptr;
+	RendererRD::DLSSFrameGeneration frame_generation;
+	bool capture_ui_alpha = false;
+	bool frame_generation_requested = false;
+	// Runs once the frame's 3D image is in the render target and before anything is drawn over
+	// it, which is the only moment a hudless copy can be taken.
+	void _process_frame_generation(const Ref<RenderSceneBuffersRD> &p_render_buffers, const RenderSceneDataRD *p_scene_data, RID p_reflection_probe);
+#endif
 	void _disable_clear_request(const RenderDataRD *p_render_data);
 
 	// needed for a single argument calls (material and uv2)
@@ -202,6 +213,11 @@ private:
 	bool volumetric_fog_filter_active = true;
 
 public:
+#ifdef STREAMLINE_ENABLED
+	void present_frame_generation(RID p_target, const Rect2i &p_rect, const Size2i &p_screen_size);
+	bool uses_ui_alpha(RID p_target) const { return frame_generation.uses_ui_alpha(p_target); }
+	void finish_frame_generation() { frame_generation.end_frame(); }
+#endif
 	static RendererSceneRenderRD *get_singleton() { return singleton; }
 
 	/* LIGHTING */
@@ -379,6 +395,8 @@ public:
 	virtual void update() override;
 
 	virtual void set_debug_draw_mode(RSE::ViewportDebugDraw p_debug_draw) override;
+
+	virtual String debug_get_upscaler_status(const Ref<RenderSceneBuffers> &p_render_buffers) const override;
 	_FORCE_INLINE_ RSE::ViewportDebugDraw get_debug_draw_mode() const {
 		return debug_draw;
 	}

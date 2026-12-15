@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "render_forward_clustered.h"
+#include "servers/rendering/renderer_viewport.h"
 
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
@@ -2260,11 +2261,19 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		SCALE_NONE,
 		SCALE_FSR2,
 		SCALE_MFX,
+		SCALE_DLSS,
 	} scale_type = SCALE_NONE;
 
 	switch (rb->get_scaling_3d_mode()) {
 		case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
 			scale_type = SCALE_FSR2;
+			break;
+		case RSE::VIEWPORT_SCALING_3D_MODE_DLSS:
+#ifdef STREAMLINE_ENABLED
+			scale_type = SCALE_DLSS;
+#else
+			scale_type = SCALE_NONE;
+#endif
 			break;
 		case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -2279,6 +2288,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool using_upscaling = scale_type != SCALE_NONE;
 
+	bool fg_motion = false;
+#ifdef STREAMLINE_ENABLED
+	fg_motion = frame_generation_requested;
+#endif
 	// check if we need motion vectors
 	// Only the view admitted by the shared RT coordinator can own GI geometry.
 	// An auxiliary view suspends GI without evicting the main view's pipelines.
@@ -2287,7 +2300,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			amd_gi->has_material_pipelines(*rtgi_scene) && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
 	const bool needs_gi_depth = using_gi_motion || (gi_ready && rtgi_validation);
 	bool motion_vectors_required;
-	if (using_debug_mvs) {
+	if (using_debug_mvs || fg_motion) {
 		motion_vectors_required = true;
 	} else if (ce_needs_motion_vectors) {
 		motion_vectors_required = true;
@@ -2773,7 +2786,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RD::get_singleton()->draw_command_end_label();
 
 		if (using_motion_pass) {
-			if (scale_type == SCALE_MFX) {
+			// (-1, -1) is a sentinel meaning "nothing wrote a motion vector here", not a motion
+			// vector. FSR2 gets away with it because Godot patched its shader to recognize the
+			// value and derive camera motion from depth on the spot
+			// (FFX_FSR2_OPTION_GODOT_DERIVE_INVALID_MOTION_VECTORS). DLSS cannot be patched: it
+			// reads whatever the buffer holds, and with mvecScale left at 1 the plugin multiplies
+			// by the render size, so the sentinel arrives as a full screen of motion at every
+			// pixel the motion pass did not overwrite -- which, in a still scene, is every pixel.
+			// History then misses everywhere on every frame and nothing ever accumulates, so the
+			// output stays at the current jittered low-resolution render and every edge crawls
+			// with the jitter sequence forever.
+			//
+			// So DLSS takes the same camera-motion pre-fill MetalFX does. The motion pass that
+			// follows overwrites it for anything actually moving.
+			if (scale_type == SCALE_MFX || scale_type == SCALE_DLSS || fg_motion) {
 				motion_vectors_store->process(rb,
 						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
 						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform);
@@ -2983,7 +3009,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		bool compositor_needs_resolved_depth = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::CompositorEffectCallbackType::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT);
 		bool using_dof = RSG::camera_attributes->camera_attributes_uses_dof(p_render_data->camera_attributes);
 		bool resolve_transparent_depth = (using_taa || using_upscaling || using_dof || compositor_needs_resolved_depth);
-		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors) && rb->has_velocity_buffer(true);
+		bool resolve_velocity_buffer = (using_taa || using_upscaling || ce_needs_motion_vectors || fg_motion) && rb->has_velocity_buffer(true);
 
 		RENDER_TIMESTAMP("Resolve Color");
 		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
@@ -3065,6 +3091,83 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 
 			RD::get_singleton()->draw_command_end_label();
+		} else if (scale_type == SCALE_DLSS) {
+#ifdef STREAMLINE_ENABLED
+			RID exposure;
+			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+				exposure = luminance->get_current_luminance_buffer(rb);
+			}
+
+			RD::get_singleton()->draw_command_begin_label("DLSS");
+			RENDER_TIMESTAMP("DLSS");
+
+			Projection correction;
+			correction.set_depth_correction(true, true, false);
+
+			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+				const real_t fov = p_render_data->scene_data->cam_projection.get_fov();
+				const real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
+
+				RendererRD::DLSSEffect::Parameters params;
+				params.viewport = rb->get_streamline_viewport(v);
+				params.internal_size = rb->get_internal_size();
+				params.target_size = rb->get_target_size();
+				params.scale = float(rb->get_internal_size().width) / float(MAX(rb->get_target_size().width, 1));
+				// Live: changing the preset re-sends the DLSS options on the next frame. The
+				// enum is contiguous from Default, so the setting maps straight onto it, and
+				// anything out of range falls back to letting the runtime choose.
+				const int preset_setting = GLOBAL_GET_CACHED(int, "rendering/anti_aliasing/quality/dlss_preset");
+				params.preset = (preset_setting > 0 && preset_setting < StreamlineVK::PRESET_MAX) ? StreamlineVK::Preset(preset_setting) : StreamlineVK::PRESET_DEFAULT;
+				params.color = rb->get_internal_texture(v);
+				params.depth = rb->get_depth_texture(v);
+				params.velocity = rb->get_velocity_buffer(false, v);
+				params.exposure = exposure;
+				// Off by default. A Streamline tagging change cannot be exercised
+				// anywhere in this repository, and the first attempt at this -- tagging an
+				// alpha-swizzled view of the colour buffer -- blacked out every opaque
+				// pixel, because the view shares the colour buffer's VkImage and the two
+				// tags collided. This copies into an image of its own instead.
+				if (GLOBAL_GET_CACHED(bool, "rendering/streamline/reactive_mask")) {
+					const Size2i dlss_internal = rb->get_internal_size();
+					if (!rb->has_texture(RB_SCOPE_DLSS, RB_TEX_DLSS_REACTIVE)) {
+						rb->create_texture(RB_SCOPE_DLSS, RB_TEX_DLSS_REACTIVE, RD::DATA_FORMAT_R8_UNORM,
+								RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT,
+								RD::TEXTURE_SAMPLES_1, dlss_internal, 1);
+					}
+					RID dlss_reactive = rb->get_texture(RB_SCOPE_DLSS, RB_TEX_DLSS_REACTIVE);
+					if (dlss_effect->build_reactive_mask(rb->get_internal_texture(v), dlss_reactive, dlss_internal, 1.0f)) {
+						params.reactive = dlss_reactive;
+					}
+				}
+				params.output = rb->get_upscaled_texture(v);
+				params.z_near = p_render_data->scene_data->z_near;
+				params.z_far = p_render_data->scene_data->z_far;
+				params.fov_y = float(p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect));
+				params.aspect = float(aspect);
+				// Streamline wants the jitter in pixels of the render target, which is the same
+				// value FSR2 is handed a few lines above.
+				params.jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
+				params.reset_accumulation = RSG::viewport->needs_temporal_reset();
+				params.orthographic = p_render_data->scene_data->cam_orthogonal;
+				params.transparent = RendererRD::TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
+
+				const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
+				const Projection &cur_proj = p_render_data->scene_data->cam_projection;
+				const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
+				const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
+
+				params.view_to_clip = correction * cur_proj;
+				params.clip_to_view = params.view_to_clip.inverse();
+				// Current clip to previous clip, the same reprojection FSR2 is given.
+				params.clip_to_prev_clip = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * params.clip_to_view;
+				params.prev_clip_to_clip = params.clip_to_prev_clip.inverse();
+				params.camera_transform = cur_transform;
+
+				dlss_effect->upscale(params);
+			}
+
+			RD::get_singleton()->draw_command_end_label();
+#endif
 		} else if (scale_type == SCALE_MFX) {
 #ifdef METAL_MFXTEMPORAL_ENABLED
 			bool reset = rb_data->ensure_mfx_temporal(mfx_temporal_effect);
@@ -6050,9 +6153,14 @@ RenderForwardClustered::RenderForwardClustered() {
 
 	taa = memnew(RendererRD::TAA);
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
+#ifdef STREAMLINE_ENABLED
+	dlss_effect = memnew(RendererRD::DLSSEffect);
+#endif
 	ss_effects = memnew(RendererRD::SSEffects);
-#ifdef METAL_MFXTEMPORAL_ENABLED
+	// Not tied to MetalFX any more: DLSS needs the same camera-motion fill, and nothing in this
+	// effect is platform-specific -- it is one compute shader over depth.
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
+#ifdef METAL_MFXTEMPORAL_ENABLED
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
 #endif
 }
@@ -6097,17 +6205,24 @@ RenderForwardClustered::~RenderForwardClustered() {
 		fsr2_effect = nullptr;
 	}
 
+#ifdef STREAMLINE_ENABLED
+	if (dlss_effect) {
+		memdelete(dlss_effect);
+		dlss_effect = nullptr;
+	}
+#endif
+
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	if (mfx_temporal_effect) {
 		memdelete(mfx_temporal_effect);
 		mfx_temporal_effect = nullptr;
 	}
+#endif
 
 	if (motion_vectors_store) {
 		memdelete(motion_vectors_store);
 		motion_vectors_store = nullptr;
 	}
-#endif
 
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RSG::light_storage->directional_shadow_atlas_set_size(0);

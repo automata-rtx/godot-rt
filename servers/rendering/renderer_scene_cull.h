@@ -1458,6 +1458,7 @@ public:
 	PASS1(set_debug_draw_mode, RSE::ViewportDebugDraw)
 	PASS1RC(Dictionary, debug_get_amd_gi_diagnostics, const Ref<RenderSceneBuffers> &)
 	PASS1RC(Dictionary, get_amd_gi_preparation_status, const Ref<RenderSceneBuffers> &)
+	PASS1RC(String, debug_get_upscaler_status, const Ref<RenderSceneBuffers> &)
 
 	PASS1(decals_set_filter, RSE::DecalFilter)
 	PASS1(light_projectors_set_filter, RSE::LightProjectorFilter)

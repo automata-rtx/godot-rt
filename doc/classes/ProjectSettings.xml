@@ -2891,6 +2891,12 @@
 			[b]Note:[/b] [Control] nodes are snapped to the nearest pixel by default. This is controlled by [member gui/common/snap_controls_to_pixels].
 			[b]Note:[/b] It is not recommended to use this setting together with [member rendering/2d/snap/snap_2d_transforms_to_pixel], as movement may appear even less smooth. Prefer only enabling that setting instead.
 		</member>
+		<member name="rendering/anti_aliasing/quality/dlss_preset" type="int" setter="" getter="" default="0" keywords="dlss, upscaling, preset, model">
+			The DL model DLSS super resolution uses, overriding the one the runtime would pick. Only has an effect on a viewport whose 3D scaling mode is [constant Viewport.SCALING_3D_MODE_DLSS] and where DLSS is actually available; it is read every frame, so it can be changed without a restart.
+			[code]Default[/code] leaves the choice to the runtime, which NVIDIA documents as preset K for DLAA, Quality and Balanced, M for Performance and L for Ultra Performance. Those defaults can change with a driver or model update.
+			Presets J and K are the transformer models: K is the higher quality of the two and costs more, J trades a little extra flicker for slightly less ghosting. L and M are sharper and more stable again, L being the more expensive; they are what the runtime already chooses for the two fastest modes.
+			[b]Note:[/b] The SDK enumerates sixteen preset slots but only these select a model. Presets A through D were removed, E and F are deprecated, and G, H, I, N and O are documented as reverting to default behavior, so none of them are offered here.
+		</member>
 		<member name="rendering/anti_aliasing/quality/msaa_2d" type="int" setter="" getter="" default="0">
 			Sets the number of multisample antialiasing (MSAA) samples to use for 2D/Canvas rendering (as a power of two). MSAA is used to reduce aliasing around the edges of polygons. A higher MSAA value results in smoother edges but can be significantly slower on some hardware, especially integrated graphics due to their limited memory bandwidth. This has no effect on shader-induced aliasing or texture aliasing.
 			[b]Note:[/b] MSAA is only supported in the Forward+ and Mobile rendering methods, not Compatibility.
@@ -3791,6 +3797,32 @@
 		</member>
 		<member name="rendering/shading/overrides/force_vertex_shading" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], forces vertex shading for all rendering. This can increase performance a lot, but also reduces quality immensely. Can be used to optimize performance on low-end mobile devices.
+		</member>
+		<member name="rendering/streamline/binary_path" type="String" setter="" getter="" default="&quot;&quot;">
+			Directory holding [code]sl.interposer.dll[/code] and the [code]sl.*.dll[/code] plugins. If empty, the directory the executable is in is used, which is where an exported game's own libraries end up.
+			[b]Note:[/b] The Streamline binaries are not distributed with the engine. Download them from an official NVIDIA Streamline release; the interposer is refused unless the operating system trusts its signature and the signer is NVIDIA.
+		</member>
+		<member name="rendering/streamline/enabled" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], loads the NVIDIA Streamline runtime at startup, which is what makes [constant Viewport.SCALING_3D_MODE_DLSS] and [member rendering/streamline/frame_generation] available.
+			[b]Note:[/b] Enabling this replaces the process's Vulkan entry-point loader with Streamline's, so it only takes effect after a restart. It does nothing outside Windows, or when the Vulkan rendering driver is not in use.
+		</member>
+		<member name="rendering/streamline/frame_generation" type="bool" setter="" getter="" default="false">
+			Requests one interpolated frame per rendered frame in a running game. Requires [member rendering/streamline/enabled], Vulkan Forward+, supported NVIDIA hardware and Reflex. This setting can change at runtime. It does not increase simulation speed.
+			One opaque SDR 3D view must present directly to the main window, either fullscreen or in a 1:1 rectangle. The editor, offscreen views, XR and multiple presented views are excluded. Pausing the scene tree or changing the presentation size interrupts interpolation.
+			See also [member rendering/streamline/hud_mask].
+		</member>
+		<member name="rendering/streamline/hud_mask" type="bool" setter="" getter="" default="true">
+			When [member rendering/streamline/frame_generation] is active, requests separate interpolation of the scene and standard alpha-blended canvas UI. Captures current UI coverage each frame on compatible opaque SDR targets. Costs a single-channel texture and an extra pass.
+			Turn this off if custom blending or shaders that read screen alpha cause artifacts. The pre-UI scene copy is still supplied. This is independent of [member rendering/streamline/reactive_mask], which affects transparent 3D surfaces during upscaling.
+		</member>
+		<member name="rendering/streamline/project_id" type="String" setter="" getter="" default="&quot;&quot;">
+			GUID issued by NVIDIA for this application. Leaving this empty falls back to a GUID built into the engine rather than to no identity at all, because NGX disables itself when it is given neither an NVIDIA-issued application ID nor a project GUID. Setting your own is what selects the per-title tuning NVIDIA ships over the air.
+		</member>
+		<member name="rendering/streamline/reactive_mask" type="bool" setter="" getter="" default="false">
+			Experimental. Supplies DLSS Super Resolution with a per-pixel hint derived from transparent 3D coverage. This can reduce ghosting at the cost of an extra mask pass. Check transparent materials in motion before enabling it. Canvas UI is drawn later and uses [member rendering/streamline/hud_mask] for frame generation.
+		</member>
+		<member name="rendering/streamline/verbose_logging" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], Streamline writes verbose logs to the user data directory. Only useful when diagnosing why a feature refuses to start.
 		</member>
 		<member name="rendering/textures/basis_universal/rdo_dict_size" type="int" setter="" getter="" default="1024">
 			The dictionary size for Rate-Distortion Optimization (RDO) when importing textures as Basis Universal and when RDO is enabled, ranging from [code]64[/code] to [code]65536[/code]. Higher values reduce the file sizes further, but make encoding times significantly longer.
