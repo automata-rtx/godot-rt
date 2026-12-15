@@ -29,6 +29,8 @@
 /**************************************************************************/
 
 #include "render_forward_clustered.h"
+
+#include "servers/rendering/renderer_rd/hybrid_pip_layout.h"
 #include "servers/rendering/renderer_viewport.h"
 
 #include "core/config/project_settings.h"
@@ -804,8 +806,9 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.cluster_shift = Math::get_shift_from_power_of_2(p_render_data->cluster_size);
 	scene_state.ubo.max_cluster_element_count_div_32 = p_render_data->cluster_max_elements / 32;
 	{
-		uint32_t cluster_screen_width = Math::division_round_up((uint32_t)p_screen_size.width, p_render_data->cluster_size);
-		uint32_t cluster_screen_height = Math::division_round_up((uint32_t)p_screen_size.height, p_render_data->cluster_size);
+		const Size2i cluster_screen_size = p_render_data->scene_data->regional_view ? p_render_data->scene_data->parent_screen_size : p_screen_size;
+		uint32_t cluster_screen_width = Math::division_round_up((uint32_t)cluster_screen_size.width, p_render_data->cluster_size);
+		uint32_t cluster_screen_height = Math::division_round_up((uint32_t)cluster_screen_size.height, p_render_data->cluster_size);
 		scene_state.ubo.cluster_type_size = cluster_screen_width * cluster_screen_height * (scene_state.ubo.max_cluster_element_count_div_32 + 32);
 		scene_state.ubo.cluster_width = cluster_screen_width;
 	}
@@ -1974,17 +1977,28 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 }
 
 void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices) {
-	// Render shadows while GI is rendering, due to how barriers are handled, this should happen at the same time
-	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
-	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
-
-	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
-	Ref<RenderBufferDataForwardClustered> rb_data;
+	const Ref<RenderSceneBuffersRD> &rb = p_render_data->render_buffers;
+	PreOpaqueView view{ rb, Ref<RenderBufferDataForwardClustered>() };
 	if (rb.is_valid() && rb->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
-		// Our forward clustered custom data buffer will only be available when we're rendering our normal view.
-		// This will not be available when rendering reflection probes.
-		rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+		view.forward_buffers = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
 	}
+	_pre_opaque_render_shadow_maps(p_render_data, view, p_use_gi, p_normal_roughness_slices, p_voxel_gi_buffer_slices);
+	_pre_opaque_render_screen_effects(p_render_data, view, p_use_ssao, p_use_ssil, p_use_ssr, p_normal_roughness_slices);
+	p_render_data->collect_contact_shadows = p_use_sscs && view.forward_buffers.is_valid() && ss_effects;
+	const PreOpaqueLighting lighting = _pre_opaque_prepare_lighting(p_render_data);
+	if (p_render_data->collect_contact_shadows) {
+		_process_sscs(p_render_data);
+	}
+	if (lighting.trace_shadows) {
+		_pre_opaque_render_rt_shadows(p_render_data, rb, view.forward_buffers);
+	}
+	_pre_opaque_render_raytraced_gi(p_render_data, rb, view.forward_buffers);
+	_pre_opaque_finish_shared(p_render_data, view, lighting);
+}
+
+void RenderForwardClustered::_pre_opaque_render_shadow_maps(RenderDataRD *p_render_data, const PreOpaqueView &p_view, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices) {
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	const Ref<RenderSceneBuffersRD> &rb = p_view.buffers;
 
 	RENDER_TIMESTAMP("Setup Shadows");
 
@@ -2001,7 +2015,6 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	p_render_data->cube_shadows.clear();
 	p_render_data->shadows.clear();
 	p_render_data->directional_shadows.clear();
-	p_render_data->collect_contact_shadows = p_use_sscs && rb_data.is_valid() && ss_effects;
 
 	float lod_distance_multiplier = p_render_data->scene_data->cam_projection.get_lod_multiplier();
 	{
@@ -2070,7 +2083,11 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	if (render_shadows) {
 		_render_shadow_end();
 	}
+}
 
+void RenderForwardClustered::_pre_opaque_render_screen_effects(RenderDataRD *p_render_data, const PreOpaqueView &p_view, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, const RID *p_normal_roughness_slices) {
+	const Ref<RenderSceneBuffersRD> &rb = p_view.buffers;
+	const Ref<RenderBufferDataForwardClustered> &rb_data = p_view.forward_buffers;
 	if (rb_data.is_valid() && ss_effects) {
 		// Note, in multiview we're allocating buffers for each eye/view we're rendering.
 		// This should allow most of the processing to happen in parallel even if we're doing
@@ -2108,7 +2125,10 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			_process_ssr(rb, p_render_data->environment, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->view_eye_offset, p_render_data->scene_data->cam_transform);
 		}
 	}
+}
 
+RenderForwardClustered::PreOpaqueLighting RenderForwardClustered::_pre_opaque_prepare_lighting(RenderDataRD *p_render_data) {
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RENDER_TIMESTAMP("Pre Opaque Render");
 
 	if (current_cluster_builder) {
@@ -2135,16 +2155,16 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	uint32_t positional_light_count = 0;
 	const bool use_rt_shadows = p_render_data->reflection_probe.is_null() && is_raytraced_shadow_mask_available(p_render_data->render_buffers);
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, use_rt_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
-	if (p_render_data->collect_contact_shadows) {
-		_process_sscs(p_render_data);
-	}
-	if (use_rt_shadows) {
-		_pre_opaque_render_rt_shadows(p_render_data, rb, rb_data);
-	}
-	_pre_opaque_render_raytraced_gi(p_render_data, rb, rb_data);
-	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
-
 	p_render_data->directional_light_count = directional_light_count;
+	return { directional_light_count, positional_light_count, use_rt_shadows };
+}
+
+void RenderForwardClustered::_pre_opaque_finish_shared(RenderDataRD *p_render_data, const PreOpaqueView &p_view, const PreOpaqueLighting &p_lighting) {
+	const Ref<RenderSceneBuffersRD> &rb = p_view.buffers;
+	const Ref<RenderBufferDataForwardClustered> &rb_data = p_view.forward_buffers;
+	const uint32_t directional_light_count = p_lighting.directional_count;
+	const uint32_t positional_light_count = p_lighting.positional_count;
+	RendererRD::TextureStorage::get_singleton()->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
 	if (current_cluster_builder) {
 		current_cluster_builder->bake_cluster();
@@ -2177,25 +2197,34 @@ void RenderForwardClustered::_process_sss(Ref<RenderSceneBuffersRD> p_render_buf
 	}
 }
 
-void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
-	scene_state.used_uniform_buffer_count = 0;
+bool RenderForwardClustered::_prepare_scene_depth(RenderDataRD *p_render_data, const Color &p_default_bg_color, ScenePassContext &r_context, bool p_reuse_scene, const Ref<RenderSceneBuffersRD> &p_parent_buffers, bool p_split_motion) {
+	ERR_FAIL_NULL_V(p_render_data, false);
+	ERR_FAIL_NULL_V(p_render_data->scene_data, false);
+
+	r_context = ScenePassContext();
+	r_context.regional = p_parent_buffers.is_valid();
+	r_context.reset_history = p_render_data->scene_data->reset_camera_history || RSG::viewport->needs_temporal_reset();
+	if (!p_reuse_scene) {
+		scene_state.used_uniform_buffer_count = 0;
+	}
 
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
-	ERR_FAIL_NULL(p_render_data);
-
-	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
-	ERR_FAIL_COND(rb.is_null());
-	Ref<RenderBufferDataForwardClustered> rb_data;
+	Ref<RenderSceneBuffersRD> &rb = r_context.rb;
+	rb = p_render_data->render_buffers;
+	ERR_FAIL_COND_V(rb.is_null(), false);
+	Ref<RenderBufferDataForwardClustered> &rb_data = r_context.rb_data;
 	if (rb->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
 		// Our forward clustered custom data buffer will only be available when we're rendering our normal view.
 		// This will not be available when rendering reflection probes.
 		rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
 	}
-	bool is_reflection_probe = p_render_data->reflection_probe.is_valid();
-	bool is_multiview = rb->get_view_count() > 1;
+	bool &is_reflection_probe = r_context.is_reflection_probe;
+	is_reflection_probe = p_render_data->reflection_probe.is_valid();
+	bool &is_multiview = r_context.is_multiview;
+	is_multiview = rb->get_view_count() > 1;
 
-	static const int texture_multisamples[RSE::VIEWPORT_MSAA_MAX] = { 1, 2, 4, 8 };
+	const int (&texture_multisamples)[RSE::VIEWPORT_MSAA_MAX] = ScenePassContext::TEXTURE_MULTISAMPLES;
 
 	//first of all, make a new render pass
 	//fill up ubo
@@ -2203,12 +2232,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RENDER_TIMESTAMP("Prepare 3D Scene");
 
 	// get info about our rendering effects
-	bool ce_needs_motion_vectors = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
-	bool ce_needs_normal_roughness = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_ROUGHNESS);
+	bool &ce_needs_motion_vectors = r_context.ce_needs_motion_vectors;
+	ce_needs_motion_vectors = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_MOTION_VECTORS);
+	bool &ce_needs_normal_roughness = r_context.ce_needs_normal_roughness;
+	ce_needs_normal_roughness = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_ROUGHNESS);
 	bool ce_needs_separate_specular = _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_NEEDS_SEPARATE_SPECULAR);
 
 	// sdfgi first
-	_update_sdfgi(p_render_data);
+	if (!p_reuse_scene) {
+		_update_sdfgi(p_render_data);
+	}
 
 	// assign render indices to voxel_gi_instances
 	for (uint32_t i = 0; i < (uint32_t)p_render_data->voxel_gi_instances->size(); i++) {
@@ -2224,7 +2257,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			light_storage->reflection_probe_set_baked_exposure(light_storage->reflection_probe_instance_get_probe(p_render_data->reflection_probe), RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes));
 		}
 	} else if (rb_data.is_valid()) {
-		current_cluster_builder = rb_data->cluster_builder;
+		if (p_parent_buffers.is_valid()) {
+			Ref<RenderBufferDataForwardClustered> parent_data = p_parent_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+			ERR_FAIL_COND_V(parent_data.is_null(), false);
+			current_cluster_builder = parent_data->cluster_builder;
+		} else {
+			current_cluster_builder = rb_data->cluster_builder;
+		}
 
 		p_render_data->voxel_gi_count = 0;
 
@@ -2241,10 +2280,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	} else {
 		ERR_PRINT("No render buffer nor reflection atlas, bug"); // Should never happen!
 		current_cluster_builder = nullptr;
-		return; // No point in continuing, we'll just crash.
+		return false; // No point in continuing, we'll just crash.
 	}
 
-	ERR_FAIL_NULL(current_cluster_builder);
+	ERR_FAIL_NULL_V(current_cluster_builder, false);
 
 	p_render_data->cluster_buffer = current_cluster_builder->get_cluster_buffer();
 	p_render_data->cluster_size = current_cluster_builder->get_cluster_size();
@@ -2255,14 +2294,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RENDER_TIMESTAMP("Setup 3D Scene");
 
 	bool using_debug_mvs = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS;
-	bool using_taa = rb->get_use_taa();
+	bool &using_taa = r_context.using_taa;
+	using_taa = rb->get_use_taa();
 
-	enum {
-		SCALE_NONE,
-		SCALE_FSR2,
-		SCALE_MFX,
-		SCALE_DLSS,
-	} scale_type = SCALE_NONE;
+	SceneScaleType &scale_type = r_context.scale_type;
+	scale_type = SCALE_NONE;
 
 	switch (rb->get_scaling_3d_mode()) {
 		case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
@@ -2286,9 +2322,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			break;
 	}
 
-	bool using_upscaling = scale_type != SCALE_NONE;
+	bool &using_upscaling = r_context.using_upscaling;
+	using_upscaling = scale_type != SCALE_NONE;
 
-	bool fg_motion = false;
+	bool &fg_motion = r_context.fg_motion;
 #ifdef STREAMLINE_ENABLED
 	fg_motion = frame_generation_requested;
 #endif
@@ -2317,11 +2354,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	p_render_data->scene_data->directional_light_count = 0;
 	p_render_data->scene_data->opaque_prepass_threshold = 0.99f;
 
-	Size2i screen_size;
-	RID color_framebuffer;
-	RID color_only_framebuffer;
+	Size2i &screen_size = r_context.screen_size;
+	RID &color_framebuffer = r_context.color_framebuffer;
+	RID &color_only_framebuffer = r_context.color_only_framebuffer;
 	RID depth_framebuffer;
-	RendererRD::MaterialStorage::Samplers samplers;
+	RendererRD::MaterialStorage::Samplers &samplers = r_context.samplers;
 
 	PassMode depth_pass_mode = PASS_MODE_DEPTH;
 	uint32_t color_pass_flags = 0;
@@ -2335,7 +2372,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_voxelgi = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool using_ssil = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
-	bool using_motion_pass = rb_data.is_valid() && using_upscaling && !using_gi_motion;
+	// Both draws reuse the same opaque and motion lists. With mixed AA,
+	// write velocity in the ordinary opaque pass of the temporal view.
+	bool using_motion_pass = rb_data.is_valid() && using_upscaling && p_split_motion && !using_gi_motion;
 
 	if (is_reflection_probe) {
 		uint32_t resolution = light_storage->reflection_probe_instance_get_resolution(p_render_data->reflection_probe);
@@ -2407,22 +2446,26 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RD::get_singleton()->draw_command_begin_label("Render Setup");
 
-	_setup_lightmaps(p_render_data, *p_render_data->lightmaps, p_render_data->scene_data->cam_transform);
-	_setup_voxelgis(*p_render_data->voxel_gi_instances);
+	if (!p_reuse_scene) {
+		_setup_lightmaps(p_render_data, *p_render_data->lightmaps, p_render_data->scene_data->cam_transform);
+		_setup_voxelgis(*p_render_data->voxel_gi_instances);
+	}
 	uint32_t depth_prepass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
 
-	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
-	render_list[RENDER_LIST_OPAQUE].sort_by_key();
-	render_list[RENDER_LIST_MOTION].sort_by_key();
-	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	if (!p_reuse_scene) {
+		_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
+		render_list[RENDER_LIST_OPAQUE].sort_by_key();
+		render_list[RENDER_LIST_MOTION].sort_by_key();
+		render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
 
-	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
-	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
-	_fill_instance_data(RENDER_LIST_MOTION, render_info);
-	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
+		int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
+		_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
+		_fill_instance_data(RENDER_LIST_MOTION, render_info);
+		_fill_instance_data(RENDER_LIST_ALPHA, render_info);
+	}
 
 	RD::get_singleton()->draw_command_end_label();
 
@@ -2490,7 +2533,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
-	bool using_sss = rb_data.is_valid() && !is_reflection_probe && scene_state.used_sss && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
+	bool &using_sss = r_context.using_sss;
+	using_sss = rb_data.is_valid() && !is_reflection_probe && scene_state.used_sss && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
 
 	if (using_sss && p_render_data->transparent_bg) {
 		WARN_PRINT_ONCE("Sub-surface scattering is not supported in viewports with a transparent background. Disabling SSS in transparent viewport.");
@@ -2538,17 +2582,24 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	// Update the compiled pipelines if any of the requirements have changed.
-	_update_dirty_geometry_pipelines();
+	if (!p_reuse_scene) {
+		_update_dirty_geometry_pipelines();
+	}
 
-	RID radiance_texture;
-	bool draw_sky = false;
-	bool draw_sky_fog_only = false;
+	RID &radiance_texture = r_context.radiance_texture;
+	bool &draw_sky = r_context.draw_sky;
+	draw_sky = false;
+	bool &draw_sky_fog_only = r_context.draw_sky_fog_only;
+	draw_sky_fog_only = false;
 	// We invert luminance_multiplier for sky so that we can combine it with exposure value.
-	float sky_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
-	float sky_brightness_multiplier = 1.0;
+	float &sky_luminance_multiplier = r_context.sky_luminance_multiplier;
+	sky_luminance_multiplier = 1.0 / rb->get_luminance_multiplier();
+	float &sky_brightness_multiplier = r_context.sky_brightness_multiplier;
+	sky_brightness_multiplier = 1.0;
 
-	Color clear_color;
-	bool load_color = false;
+	Color &clear_color = r_context.clear_color;
+	bool &load_color = r_context.load_color;
+	load_color = false;
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
 		clear_color = Color(0, 0, 0, 1); //in overdraw mode, BG should always be black
@@ -2609,14 +2660,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 			RID sky_rid = environment_get_sky(p_render_data->environment);
 			if (sky_rid.is_valid()) {
-				sky.update_radiance_buffers(rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_brightness_multiplier);
+				if (!p_reuse_scene) {
+					sky.update_radiance_buffers(p_parent_buffers.is_valid() ? p_parent_buffers : rb, p_render_data->environment, p_render_data->scene_data->cam_transform.origin, time, sky_luminance_multiplier, sky_brightness_multiplier);
+				}
 				radiance_texture = sky.sky_get_radiance_texture_rd(sky_rid);
 			} else {
 				// do not try to draw sky if invalid
 				draw_sky = false;
 			}
 
-			if (draw_sky || draw_sky_fog_only) {
+			if ((draw_sky || draw_sky_fog_only) && !r_context.regional) {
 				// update sky half/quarter res buffers (if required)
 				sky.update_res_buffers(rb, p_render_data->environment, time, sky_luminance_multiplier, sky_brightness_multiplier);
 			}
@@ -2633,23 +2686,35 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	// After this point clear_color has linear encoding.
 
-	RSE::ViewportMSAA msaa = rb->get_msaa_3d();
-	bool use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
+	RSE::ViewportMSAA &msaa = r_context.msaa;
+	msaa = rb->get_msaa_3d();
+	bool &use_msaa = r_context.use_msaa;
+	use_msaa = msaa != RSE::VIEWPORT_MSAA_DISABLED;
 
-	bool ce_pre_opaque_resolved_color = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_COLOR, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
-	bool ce_post_opaque_resolved_color = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_COLOR, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE);
-	bool ce_pre_transparent_resolved_color = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_COLOR, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT);
+	bool &ce_pre_opaque_resolved_color = r_context.ce_pre_opaque_resolved_color;
+	ce_pre_opaque_resolved_color = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_COLOR, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
+	bool &ce_post_opaque_resolved_color = r_context.ce_post_opaque_resolved_color;
+	ce_post_opaque_resolved_color = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_COLOR, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE);
+	bool &ce_pre_transparent_resolved_color = r_context.ce_pre_transparent_resolved_color;
+	ce_pre_transparent_resolved_color = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_COLOR, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT);
 
-	bool ce_pre_opaque_resolved_depth = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
-	bool ce_post_opaque_resolved_depth = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE);
-	bool ce_pre_transparent_resolved_depth = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT);
+	bool &ce_pre_opaque_resolved_depth = r_context.ce_pre_opaque_resolved_depth;
+	ce_pre_opaque_resolved_depth = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_OPAQUE);
+	bool &ce_post_opaque_resolved_depth = r_context.ce_post_opaque_resolved_depth;
+	ce_post_opaque_resolved_depth = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_OPAQUE);
+	bool &ce_pre_transparent_resolved_depth = r_context.ce_pre_transparent_resolved_depth;
+	ce_pre_transparent_resolved_depth = use_msaa && _compositor_effects_has_flag(p_render_data, RSE::COMPOSITOR_EFFECT_FLAG_ACCESS_RESOLVED_DEPTH, RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT);
 
-	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
-	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
-	bool force_depth_pre_pass = needs_gi_depth || using_rt_shadows || scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil;
-	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
+	bool &debug_voxelgis = r_context.debug_voxelgis;
+	debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
+	bool &debug_sdfgi_probes = r_context.debug_sdfgi_probes;
+	debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
+	bool force_depth_pre_pass = r_context.regional || needs_gi_depth || using_rt_shadows || scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil;
+	bool &depth_pre_pass = r_context.depth_pre_pass;
+	depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 
-	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
+	SceneShaderForwardClustered::ShaderSpecialization &base_specialization = r_context.base_specialization;
+	base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 
 	if (depth_pre_pass) { //depth pre pass
@@ -2696,6 +2761,33 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
+	// Publish the completed pass decisions once, after depth preparation succeeds.
+	// Each regional view retains its own snapshot while sharing the render lists.
+	r_context.color_pass_flags = color_pass_flags;
+	r_context.using_separate_specular = using_separate_specular;
+	r_context.using_ssao = depth_pre_pass && using_ssao;
+	r_context.using_sscs = using_sscs;
+	r_context.using_ssr = using_ssr;
+	r_context.using_sdfgi = using_sdfgi;
+	r_context.using_voxelgi = using_voxelgi;
+	r_context.reverse_cull = reverse_cull;
+	r_context.using_ssil = using_ssil;
+	r_context.using_motion_pass = using_motion_pass;
+	return true;
+}
+
+void RenderForwardClustered::_render_scene_pre_opaque(RenderDataRD *p_render_data, ScenePassContext &r_context) {
+	Ref<RenderSceneBuffersRD> &rb = r_context.rb;
+	Ref<RenderBufferDataForwardClustered> &rb_data = r_context.rb_data;
+	bool &using_ssr = r_context.using_ssr;
+	bool &using_sdfgi = r_context.using_sdfgi;
+	bool &using_voxelgi = r_context.using_voxelgi;
+	bool &using_ssil = r_context.using_ssil;
+	bool &ce_pre_opaque_resolved_color = r_context.ce_pre_opaque_resolved_color;
+	bool &ce_pre_opaque_resolved_depth = r_context.ce_pre_opaque_resolved_depth;
+	bool &depth_pre_pass = r_context.depth_pre_pass;
+	bool &using_ssao = r_context.using_ssao;
+
 	{
 		if (ce_pre_opaque_resolved_color) {
 			// We haven't rendered color data yet so...
@@ -2726,7 +2818,55 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 	}
-	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, r_context.using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+}
+
+void RenderForwardClustered::_render_scene_color(RenderDataRD *p_render_data, const Color &p_default_bg_color, ScenePassContext &r_context) {
+	Ref<RenderSceneBuffersRD> &rb = r_context.rb;
+	Ref<RenderBufferDataForwardClustered> &rb_data = r_context.rb_data;
+	bool &is_reflection_probe = r_context.is_reflection_probe;
+	bool &is_multiview = r_context.is_multiview;
+	bool &ce_needs_motion_vectors = r_context.ce_needs_motion_vectors;
+	bool &ce_needs_normal_roughness = r_context.ce_needs_normal_roughness;
+	const bool fg_motion = r_context.fg_motion;
+	bool &using_taa = r_context.using_taa;
+	bool &using_upscaling = r_context.using_upscaling;
+	Size2i &screen_size = r_context.screen_size;
+	RID &color_framebuffer = r_context.color_framebuffer;
+	RID &color_only_framebuffer = r_context.color_only_framebuffer;
+	RendererRD::MaterialStorage::Samplers &samplers = r_context.samplers;
+	uint32_t &color_pass_flags = r_context.color_pass_flags;
+	bool &using_separate_specular = r_context.using_separate_specular;
+	bool &using_ssr = r_context.using_ssr;
+	bool &reverse_cull = r_context.reverse_cull;
+	bool &using_ssil = r_context.using_ssil;
+	bool &using_motion_pass = r_context.using_motion_pass;
+	bool &using_sss = r_context.using_sss;
+	RID &radiance_texture = r_context.radiance_texture;
+	bool &draw_sky = r_context.draw_sky;
+	bool &draw_sky_fog_only = r_context.draw_sky_fog_only;
+	float &sky_luminance_multiplier = r_context.sky_luminance_multiplier;
+	float &sky_brightness_multiplier = r_context.sky_brightness_multiplier;
+	Color &clear_color = r_context.clear_color;
+	bool &load_color = r_context.load_color;
+	RSE::ViewportMSAA &msaa = r_context.msaa;
+	bool &use_msaa = r_context.use_msaa;
+	bool &ce_post_opaque_resolved_color = r_context.ce_post_opaque_resolved_color;
+	bool &ce_pre_transparent_resolved_color = r_context.ce_pre_transparent_resolved_color;
+	bool &ce_post_opaque_resolved_depth = r_context.ce_post_opaque_resolved_depth;
+	bool &ce_pre_transparent_resolved_depth = r_context.ce_pre_transparent_resolved_depth;
+	bool &debug_voxelgis = r_context.debug_voxelgis;
+	bool &debug_sdfgi_probes = r_context.debug_sdfgi_probes;
+	bool &depth_pre_pass = r_context.depth_pre_pass;
+	SceneShaderForwardClustered::ShaderSpecialization &base_specialization = r_context.base_specialization;
+	SceneScaleType &scale_type = r_context.scale_type;
+	const int (&texture_multisamples)[RSE::VIEWPORT_MSAA_MAX] = ScenePassContext::TEXTURE_MULTISAMPLES;
+	if (r_context.regional && (draw_sky || draw_sky_fog_only)) {
+		// SkyRD retains shared camera scratch. Restore this region immediately
+		// before its draws rather than using the last prepared region's projection.
+		sky.setup_sky(p_render_data, screen_size);
+		sky.update_res_buffers(rb, p_render_data->environment, time, sky_luminance_multiplier, sky_brightness_multiplier);
+	}
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
@@ -2757,7 +2897,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true);
 
 	{
-		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
+		bool render_motion_pass = using_motion_pass && !render_list[RENDER_LIST_MOTION].elements.is_empty();
 
 		{
 			Vector<Color> c;
@@ -2935,7 +3075,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		rb->ensure_upscaled();
 	}
 
-	if (scene_state.used_screen_texture || global_surface_data.screen_texture_used) {
+	// Regional eligibility rejects visible consumers of parent screen buffers.
+	// Loaded offscreen materials can still set these global hints; allocating
+	// their unused child backbuffers here would defer allocation until first ADS.
+	if (scene_state.used_screen_texture || (!r_context.regional && global_surface_data.screen_texture_used)) {
 		RENDER_TIMESTAMP("Copy Screen Texture");
 
 		_render_buffers_ensure_screen_texture(p_render_data);
@@ -2946,7 +3089,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 
-	if (scene_state.used_depth_texture || global_surface_data.depth_texture_used) {
+	if (scene_state.used_depth_texture || (!r_context.regional && global_surface_data.depth_texture_used)) {
 		RENDER_TIMESTAMP("Copy Depth Texture");
 
 		_render_buffers_ensure_depth_texture(p_render_data);
@@ -3073,10 +3216,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.output = rb->get_upscaled_texture(v);
 				params.z_near = p_render_data->scene_data->z_near;
 				params.z_far = p_render_data->scene_data->z_far;
-				params.fovy = fovy;
+				// FSR2 consumes radians directly. Preserve upstream handling
+				// outside the cropped camera path.
+				params.fovy = r_context.regional ? RendererRD::HybridPiPRegion::vertical_fov_radians(p_render_data->scene_data->cam_projection) : fovy;
 				params.jitter = jitter;
 				params.delta_time = float(time_step);
-				params.reset_accumulation = false; // FIXME: The engine does not provide a way to reset the accumulation.
+				params.reset_accumulation = r_context.reset_history;
 
 				Projection correction;
 				correction.set_depth_correction(true, true, false);
@@ -3085,7 +3230,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				const Projection &cur_proj = p_render_data->scene_data->cam_projection;
 				const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
 				const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
-				params.reprojection = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
+				params.reprojection = params.reset_accumulation ? Projection() : (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
 
 				fsr2_effect->upscale(params);
 			}
@@ -3109,6 +3254,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				const real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
 
 				RendererRD::DLSSEffect::Parameters params;
+				params.scope_attempt = r_context.scope_attempt;
+				params.scope_region = r_context.scope_region;
 				params.viewport = rb->get_streamline_viewport(v);
 				params.internal_size = rb->get_internal_size();
 				params.target_size = rb->get_target_size();
@@ -3142,12 +3289,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.output = rb->get_upscaled_texture(v);
 				params.z_near = p_render_data->scene_data->z_near;
 				params.z_far = p_render_data->scene_data->z_far;
-				params.fov_y = float(p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect));
+				// StreamlineVK converts the shared camera interface from degrees.
+				params.fov_y = r_context.regional ? float(Math::rad_to_deg(RendererRD::HybridPiPRegion::vertical_fov_radians(p_render_data->scene_data->cam_projection))) : float(p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect));
 				params.aspect = float(aspect);
 				// Streamline wants the jitter in pixels of the render target, which is the same
 				// value FSR2 is handed a few lines above.
 				params.jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
-				params.reset_accumulation = RSG::viewport->needs_temporal_reset();
+				params.reset_accumulation = r_context.reset_history;
 				params.orthographic = p_render_data->scene_data->cam_orthogonal;
 				params.transparent = RendererRD::TextureStorage::get_singleton()->render_target_get_transparent(rb->get_render_target());
 
@@ -3159,8 +3307,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.view_to_clip = correction * cur_proj;
 				params.clip_to_view = params.view_to_clip.inverse();
 				// Current clip to previous clip, the same reprojection FSR2 is given.
-				params.clip_to_prev_clip = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * params.clip_to_view;
-				params.prev_clip_to_clip = params.clip_to_prev_clip.inverse();
+				if (params.reset_accumulation) {
+					params.clip_to_prev_clip = Projection();
+					params.prev_clip_to_clip = Projection();
+				} else {
+					const Projection prev_view_to_clip = correction * prev_proj;
+					params.clip_to_prev_clip = prev_view_to_clip * prev_transform.affine_inverse() * cur_transform * params.clip_to_view;
+					// Build the reverse from camera factors. Inverting their product can lose
+					// the final pivot with a large translation and a very close near plane.
+					params.prev_clip_to_clip = params.view_to_clip * cur_transform.affine_inverse() * prev_transform * prev_view_to_clip.inverse();
+				}
 				params.camera_transform = cur_transform;
 
 				dlss_effect->upscale(params);
@@ -3198,11 +3354,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (using_taa) {
 			RD::get_singleton()->draw_command_begin_label("TAA");
 			RENDER_TIMESTAMP("TAA");
-			taa->process(rb, rb->get_base_data_format(), p_render_data->scene_data->z_near, p_render_data->scene_data->z_far);
+			const Size2i taa_reference_size = r_context.regional && (p_render_data->scene_data->region_to_parent_uv.x < 1.0f || p_render_data->scene_data->region_to_parent_uv.y < 1.0f) ? p_render_data->scene_data->parent_screen_size : rb->get_internal_size();
+			taa->process(rb, rb->get_base_data_format(), p_render_data->scene_data->z_near, p_render_data->scene_data->z_far, r_context.reset_history, taa_reference_size);
 			RD::get_singleton()->draw_command_end_label();
 		}
 	}
+}
 
+void RenderForwardClustered::_render_scene_present(RenderDataRD *p_render_data, const ScenePassContext &p_context) {
+	const Ref<RenderSceneBuffersRD> &rb = p_context.rb;
+	const Ref<RenderBufferDataForwardClustered> &rb_data = p_context.rb_data;
 	if (rb_data.is_valid()) {
 		_debug_draw_cluster(rb);
 
@@ -3228,6 +3389,26 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			sdfgi->debug_draw(p_render_data->scene_data->view_count, p_render_data->scene_data->view_projection, p_render_data->scene_data->cam_transform, size.x, size.y, rb->get_render_target(), source_texture, view_rids);
 		}
 	}
+}
+
+void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) {
+	const SceneRoute route = _route_hybrid_pip(p_render_data, p_default_bg_color);
+	if (route == SceneRoute::PRESENTED) {
+		return;
+	}
+	ScenePassContext context;
+	if (!_prepare_scene_depth(p_render_data, p_default_bg_color, context)) {
+		return;
+	}
+	context.reset_history |= route == SceneRoute::RESET_UNIFORM_HISTORY;
+	if (context.reset_history && context.rb.is_valid() && context.rb->has_texture(RB_SCOPE_RT_SHADOWS, RB_TEX_RT_HISTORY_META)) {
+		// Uniform screen history may predate many ADS frames. A zero stored depth
+		// rejects every old shadow tap without releasing the prepared textures.
+		RD::get_singleton()->texture_clear(context.rb->get_texture(RB_SCOPE_RT_SHADOWS, RB_TEX_RT_HISTORY_META), Color(0, 0, 0, 0), 0, 1, 0, 1);
+	}
+	_render_scene_pre_opaque(p_render_data, context);
+	_render_scene_color(p_render_data, p_default_bg_color, context);
+	_render_scene_present(p_render_data, context);
 }
 
 void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_render_data) {
@@ -6166,6 +6347,7 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	_free_hybrid_pip();
 	// Join workers while the device, shader cache and scene are still alive.
 	if (amd_gi) {
 		memdelete(amd_gi);
