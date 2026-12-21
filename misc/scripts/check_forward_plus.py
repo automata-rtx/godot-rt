@@ -213,6 +213,14 @@ def check_forward_plus(rd: Path = RD) -> None:
     if "layout(location = 3) out vec4 gi_feedback;" not in scene:
         raise ValueError("GI feedback must follow color, specular and velocity")
 
+    # LightStorage packs the feedback multipliers by type even for direct-only lights.
+    vertex, fragment = scene.split("#[fragment]", 1)
+    for stage, code, axes in (("vertex", vertex, "yzx"), ("fragment", fragment, "xyzw")):
+        reads = re.findall(r"gi_feedback_lights\.offsets\.([xyzw])\s*\+\s*(light_index|i)\b", code)
+        expected = [(axis, "i" if axis == "x" else "light_index") for axis in axes]
+        if reads != expected:
+            raise ValueError(f"Forward+ {stage} GI light reads must match LightStorage order and indices {expected}")
+
     # These interpolators bridge the vertex and fragment versions of the GI feedback shader.
     start = re.search(r"actions\.base_varying_index\s*=\s*(\d+)", compiler)
     if not start or int(start[1]) <= 16:

@@ -8,7 +8,7 @@ Base revision `4.8-stable` (`6b1d9928da`). Use [the single-file game guide](../G
 | `feature/4.8-vbao` | Upstream SSAO | [VBAO](internals/ambient-occlusion.md) • one final AO writer per view |
 | `feature/4.8-rt-core` | Vulkan and RenderingDevice | [Shared geometry](internals/shared-raytracing.md) • [device tests](validation/rt-core/README.md) |
 | `feature/4.8-rt-shadows` | Shared RT core | [Shadow routing, filters and fallback](internals/rt-shadows.md) • [shader checks](validation/rt-shadows/check_shaders.py) |
-| `feature/4.8-amd-gi` | Same RT core | [GI](internals/amd-gi.md) • [materials](internals/rt-materials.md) • [loading](internals/amd-gi-preparation.md) • [shader checks](validation/amd-gi/check_shaders.py) |
+| `feature/4.8-amd-gi` | Same RT core | [GI](internals/amd-gi.md) • [materials](internals/rt-materials.md) • [loading](internals/amd-gi-preparation.md) • [shader checks](validation/amd-gi/check_shaders.py) • [lighting lab](validation/amd-gi/BOUNCE_LAB.md) |
 | `feature/4.8-streamline` | Windows Vulkan | [DLSS, temporal scaling and final presentation](internals/dlss.md) |
 | `feature/4.8-hybrid-pip` | Streamline | [Regional scheduling, masking and FG](internals/hybrid-pip.md) • [validation](validation/hybrid_pip/README.md) |
 

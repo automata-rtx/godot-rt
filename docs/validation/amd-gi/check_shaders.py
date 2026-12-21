@@ -68,7 +68,7 @@ def variants():
                 f"AMD_GI_PASS={i} AMD_GI_DIAGNOSTIC_REFLECTION AMD_GI_DIAGNOSTIC_HITS"
                 " AMD_GI_DIAGNOSTIC_SOURCE AMD_GI_VALIDATE_LIGHT_GRID"
             )
-        if i in (10, 18, 32, 59):
+        if i in (10, 13, 18, 27, 31, 32, 39, 59):
             yield "amd_gi", "comp", f"AMD_GI_PASS={i} AMD_GI_REGIONAL_BATCH"
     for flags in ("", "UBERSHADER", "TEXTURE_STREAMING UV_USED STREAMING_LOD_USED", "USE_DOUBLE_PRECISION"):
         for motion in ("", "MOTION_VECTORS GI_PREVIOUS_POSITION"):

@@ -3,15 +3,15 @@
 In 4.8 Project Settings, use General with Advanced Settings enabled and search for `amd_gi`.
 Setting keys and runtime access are unchanged.
 
-Emitter-transition history retention defaults to **on**. The three other controls default to **off**.
-These changes do not replace
-AMD GI, increase its primary-ray allowance, or enable GI by themselves.
+The second-bounce estimator defaults to **2** and emitter-transition history retention to **on**.
+The three other switches default to **off**. These options keep the primary ray budget unchanged.
 
 Use live `ProjectSettings` keys under
 `rendering/global_illumination/amd_gi/improvements/`:
 
 | Key | Practical effect | Tradeoff |
 | --- | --- | --- |
+| `multibounce_estimator` | 0 original, 1 average actual traces including misses, 2 also weight history by the number of new samples. All require `multibounce`. | The original can become much brighter as the tracing probability falls. The corrected modes can expose underlit surfaces. Check dark corners against a reference before authoring compensation. |
 | `responsive_history` | Repeated lighting changes replace stale bounce sooner. Stable regions recover longer history. | Mistaking sampling noise for change can increase noise. Extra cache bandwidth and 22 MiB metadata, or 44 MiB with multibounce, at default capacity. No extra rays. |
 | `demand_scheduling` | Spend the existing probe-update budget on missing, changing, or overdue regions. | More selection work; different rays can cost different amounts. Does not increase spatial resolution. Change priority uses `responsive_history`; coverage and age priority work independently. |
 | `cache_transitions` | Blend fine lighting into its immediate coarser estimate near the sample threshold. | Detail appears earlier and more gradually, potentially admitting noise or blur. No extra persistent storage or rays. Does not fix transitions between world-cell size levels. |
@@ -19,7 +19,9 @@ Use live `ProjectSettings` keys under
 
 Switching any option resets GI history for a clean comparison. Response toggles
 also resize cache storage. Let these application costs settle before measuring.
-Keep all switches false for the original algorithm. GI disabled allocates/renders
+For the original sampling comparison, set `improvements/multibounce_estimator` and
+`near_field/sampling_mode` to 0 under `rendering/global_illumination/amd_gi/`
+and turn off all four improvement switches. GI disabled allocates/renders
 none of this optional metadata or work.
 
 ```gdscript

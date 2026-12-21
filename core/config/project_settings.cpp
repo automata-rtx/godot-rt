@@ -1886,6 +1886,7 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/importance_sampling", true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/sky_sampling", PROPERTY_HINT_ENUM, "Uniform Hemisphere,Cosine Hemisphere,Luminance Importance"), 1);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/adaptive_sampling", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/near_field/sampling_mode", PROPERTY_HINT_ENUM, "Original,Per Axis,Per Axis Near Biased,Per Axis Near Biased Stable Cone"), 3);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/probe_cache", true);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/light_resampling", false);
 	GLOBAL_DEF_BASIC("rendering/global_illumination/amd_gi/reflections/enabled", true);
@@ -1919,6 +1920,7 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/tuning/cache_history_updates", PROPERTY_HINT_RANGE, "12,16,1"), 16);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/tuning/denoiser_history_scale", PROPERTY_HINT_RANGE, "0.75,1,0.05"), 1.0);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/tuning/distant_cell_scale", PROPERTY_HINT_RANGE, "0.75,1,0.05"), 1.0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/improvements/multibounce_estimator", PROPERTY_HINT_ENUM, "Original,Traced Samples,Traced Samples Weighted History"), 2);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/responsive_history", false);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/demand_scheduling", false);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/cache_transitions", false);

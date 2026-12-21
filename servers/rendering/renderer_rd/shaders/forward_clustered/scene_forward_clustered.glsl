@@ -3139,7 +3139,7 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 						diffuse_light, direct_specular_light);
 #ifdef GI_FEEDBACK
-				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.w + light_index];
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.y + light_index];
 				gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
 				gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
 #endif
@@ -3209,7 +3209,7 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 						diffuse_light, direct_specular_light);
 #ifdef GI_FEEDBACK
-				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.y + light_index];
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.z + light_index];
 				gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
 				gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
 #endif
@@ -3279,7 +3279,7 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 						diffuse_light, direct_specular_light);
 #ifdef GI_FEEDBACK
-				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.z + light_index];
+				float gi_energy = gi_feedback_lights.energy[gi_feedback_lights.offsets.w + light_index];
 				gi_diffuse_light += (diffuse_light - gi_before_diffuse) * gi_energy;
 				gi_specular_light += (direct_specular_light - gi_before_specular) * gi_energy;
 #endif

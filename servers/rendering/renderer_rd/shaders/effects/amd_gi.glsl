@@ -622,10 +622,18 @@ vec4 read_component(uint cell, bool previous, bool indirect) {
 	}
 	return vec4(0);
 }
+// 0 = original, 1 = average actual traces, 2 = also weight history by batch size.
+uint multibounce_estimator() {
+	return (frame.options.z >> 4u) & 3u;
+}
 vec4 read_cache(uint cell, bool previous) {
 	vec4 direct = read_component(cell, previous, false);
 	if (params.bounces != 0u) {
-		direct.rgb += read_component(cell, previous, true).rgb;
+		vec4 indirect = read_component(cell, previous, true);
+		direct.rgb += indirect.rgb;
+		if (multibounce_estimator() != 0u) {
+			direct.w = max(direct.w, indirect.w);
+		}
 	}
 	return direct;
 }
@@ -1635,7 +1643,8 @@ void populate_secondary(uint id) {
 		}
 	}
 	uint state = gi_random(frame.motion.y != 0u ? hit_samples.data[owner].links.z : owner);
-	if (random_float(state) <= 1.0 - frame.settings.z) {
+	float draw = random_float(state);
+	if (multibounce_estimator() == 0u ? draw <= 1.0 - frame.settings.z : draw < 1.0 - frame.settings.z) {
 		return;
 	}
 	RayHit source = primary_hit(owner);
@@ -1716,7 +1725,13 @@ vec3 indirect_hit(uint hit) {
 	// must not change that sampled direction or its PDF.
 	vec3 sampled_direction = secondary_rays.data[hit].direction_cache.xyz;
 	vec4 brdf_pdf = gi_cache_unpack(gi_cache_pack(vec4(gi_rough_brdf(source.diffuse.rgb, source.normal_mask.xyz, -source.direction_cache.xyz, sampled_direction), max(dot(source.normal_mask.xyz, sampled_direction), 0.0) / PI)));
-	return ((outgoing * brdf_pdf.rgb) / brdf_pdf.w) / frame.settings.z;
+	if (!(brdf_pdf.w > 0.0)) {
+		return vec3(0);
+	}
+	vec3 value = (outgoing * brdf_pdf.rgb) / brdf_pdf.w;
+	// A cache mean is conditional on tracing, not on hitting. Only the
+	// uncached estimate at resolve needs the inverse survival probability.
+	return multibounce_estimator() == 0u ? value / frame.settings.z : value;
 }
 void shade_indirect_hit(uint id);
 #ifdef AMD_GI_WORLD_WRITES
@@ -1728,24 +1743,35 @@ void shade_indirect_hit(uint id) {
 		id = work.hit_indices[id];
 	}
 	uint cell = floatBitsToUint(rays.data[id].direction_cache.w);
-	RayHit secondary = secondary_hit(id);
-	bool valid = cell != INVALID && secondary.position.w >= 0.0 && floatBitsToUint(secondary.direction_cache.w) != INVALID;
-	vec3 value = valid ? indirect_hit(id) : vec3(0);
-	if (frame.motion.y != 0u) {
-		hit_samples.data[id].indirect = vec4(value, valid ? 1.0 : 0.0);
-	}
-	if (!valid || (frame.motion.y == 0u && owners.data[cell] != id)) {
+	if (cell == INVALID || (frame.motion.y == 0u && owners.data[cell] != id)) {
 		return;
 	}
+	RayRecord secondary = secondary_rays.data[id];
+	bool registered = secondary.position.w >= 0.0 && floatBitsToUint(secondary.direction_cache.w) != INVALID;
+	// trace_record writes a unit direction even on a miss. Skipped rays
+	// retain empty_ray's zero direction. Allocation failures are unknown.
+	bool miss = secondary.position.w < 0.0 && dot(secondary.direction_cache.xyz, secondary.direction_cache.xyz) > 0.5;
+	if (!registered && !(multibounce_estimator() != 0u && miss)) {
+		return;
+	}
+	vec3 value = registered ? indirect_hit(id) : vec3(0);
+	if (frame.motion.y != 0u) {
+		hit_samples.data[id].indirect = vec4(value, 1.0);
+	}
 	uint index = (cell / TILE_CELLS) * 64u + cell % TILE_CELLS;
-	uvec3 quantized = gi_cache_quantize(value);
-	atomicAdd(pending_indirect_cache.data[index].x, quantized.x);
-	atomicAdd(pending_indirect_cache.data[index].y, quantized.y);
-	atomicAdd(pending_indirect_cache.data[index].z, quantized.z);
+	if (registered) {
+		uvec3 quantized = gi_cache_quantize(value);
+		atomicAdd(pending_indirect_cache.data[index].x, quantized.x);
+		atomicAdd(pending_indirect_cache.data[index].y, quantized.y);
+		atomicAdd(pending_indirect_cache.data[index].z, quantized.z);
+	}
 	atomicAdd(pending_indirect_cache.data[index].w, 1u);
 }
 #endif
 uvec2 blend_hit_samples(uint cell, bool indirect, uvec2 old, uvec3 sum, uint count) {
+	if (indirect && multibounce_estimator() != 0u && count == 0u) {
+		return old; // No observation. Normal tile expiration and resets still apply.
+	}
 	vec4 history = gi_cache_unpack(old);
 	vec4 update = vec4(vec3(sum) / 1000.0, float(count));
 	float maximum_count = frame.tuning.x;
@@ -1757,6 +1783,12 @@ uvec2 blend_hit_samples(uint cell, bool indirect, uvec2 old, uvec3 sum, uint cou
 		float limit = mix(frame.tuning.x, 3.0, gi_response_confidence(state));
 		history *= min(1.0, limit / max(history.w, 1.0));
 		maximum_count = min(maximum_count, limit + 1.0);
+	}
+	if (indirect && multibounce_estimator() == 2u) {
+		// Combine sums and evidence together. Cap the stored weight only
+		// after computing the mean, including when a batch exceeds the cap.
+		vec4 total = history + update;
+		return gi_cache_pack(total * min(1.0, maximum_count / total.w));
 	}
 	return gi_cache_pack(gi_cache_accumulate(history, update, maximum_count));
 }
@@ -1867,7 +1899,22 @@ void resolve_probe(uint slot, uint lane) {
 				vec3 direct = frame.motion.y != 0u ? hit_samples.data[ray_id].direct.rgb : shade_transport(ray, gi_random(ray_id), INVALID);
 				value = accumulate_probe_radiance(value, gi_denoiser_remove_nans(vec4(direct, 0)).rgb);
 			}
-			if (params.bounces != 0u) {
+			if (params.bounces != 0u && multibounce_estimator() != 0u) {
+				// Route by primary distance before looking at the continuation.
+				// Long primaries already get the entire indirect cache below.
+				// In owner-only mode other rays have no individual trial.
+				if (primary_bypass) {
+					vec3 contribution;
+					if (frame.motion.y != 0u) {
+						contribution = hit_samples.data[ray_id].indirect.rgb / frame.settings.z;
+					} else {
+						uint cell = floatBitsToUint(ray.direction_cache.w);
+						contribution = read_component(cell, false, true).rgb;
+						cache_change = gi_cache_change(cell, true);
+					}
+					value = accumulate_probe_radiance(value, gi_denoiser_remove_nans(vec4(contribution, 0)).rgb);
+				}
+			} else if (params.bounces != 0u) {
 				RayHit secondary = secondary_hit(ray_id);
 				bool bypass = frame.motion.y != 0u ? hit_samples.data[ray_id + primary_ray_count()].links.w != 0u : secondary.position.w >= 0.0 && secondary.position.w < cache_cell_size(secondary.position.xyz);
 				if (bypass) {

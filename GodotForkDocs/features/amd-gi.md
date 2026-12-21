@@ -8,8 +8,14 @@ Godot materials, lights, scene changes, and Vulkan. It is not a general replacem
 for every Godot GI feature. Start with the defaults below; there is no validated
 universal performance preset.
 
-By default, brief emissive flashes retain GI history in scenes with a powered
-analytic light. The response, scheduling, and cache-transition experiments
+If diffuse lighting darkens as the camera turns, compare live `rendering/global_illumination/amd_gi/near_field/sampling_mode` 3 (default, stable cone) against 2 (same samples) or 0 (original AMD behavior). Check dark creases before changing materials. This changes the lighting estimate and leaves the speed of lighting updates alone.
+
+For direct-only flashes use `light_indirect_energy = 0.0` on the light.
+Direct lighting and shadows remain active. Exclude any decorative transparent
+flare from GI transport with `GI_MODE_DISABLED`. An opaque emissive material
+is a separate source and can still enter previous-frame lighting.
+By default, the first or last emissive mesh can retain GI history when
+a powered analytic light contributes before and after the change. The response, scheduling, and cache-transition experiments
 default off. See the [settings and reference comparison](amd-gi-improvements.md).
 
 ## Enable it
@@ -69,7 +75,7 @@ existing projects keep their own overrides.
 | --- | --- | --- |
 | `enabled` | `false` | Master GI switch; enable after satisfying the startup prerequisite. |
 | `probe_spacing` | `16` | Choose 8, 16, or 32. Approximately 1, 1/4, or 1/16 primary probe ray per internal pixel per frame; larger spacing reduces update density. Stored probes retain an 8-pixel grid. |
-| `multibounce` | `true` | Secondary cache transport. Disabling removes continuation/indirect work and its storage, but removes indirect bounces. |
+| `multibounce` | `true` | Secondary cache transport. The [estimator](amd-gi-improvements.md) defaults to weighted traced samples. Disabling multibounce removes secondary rays and their cache. First-bounce diffuse lighting remains active. |
 | `reflections/enabled` | `true` | Separate glossy path; disabling skips it and releases its sized resources. |
 | `reflections/half_resolution` | `true` | Rotating samples at one per 2x2 internal pixels. Full resolution costs more but can improve fine geometry. |
 | `reflections/trace_roughness_threshold` | `0.2` | Trace dedicated reflection rays up to this roughness; higher values can stabilize moderately rough surfaces at additional cost. Clamped to the advanced probe threshold. |
