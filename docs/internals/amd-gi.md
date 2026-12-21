@@ -14,21 +14,21 @@ not an incidental Godot port; do not silently substitute it.
 
 Godot owns scene/material lifetime, buffer creation, GPU dependencies, shader
 translation, visible receiver inputs, light conventions, and presentation. AMD
-owns probe/cache sampling, GridStream proposals, accumulation, continuation weights,
-reconstruction, and denoising. GLSL translation and native source-material dispatch
-are necessary adapters; this is not a claim of bit-identical output to Capsaicin.
+provides probe/cache sampling, GridStream proposals, reconstruction and
+denoising. The fork changes secondary accumulation and the near-field cone
+as detailed below. GLSL translation and native material dispatch adapt the
+reference to Godot. Keep the original comparison modes available.
 
 ## Source map
 
 The owner-authorized [improvement experiments](../../GodotForkDocs/features/amd-gi-improvements.md)
-use `FrameUniform.options[2]` bits 0–3; `options[1]` remains the reflection-enable
+use `FrameUniform.options[2]` bits 0–5; `options[1]` remains the reflection-enable
 flag. Bit 3 defaults on and bits 0–2 default off. Toggling a bit resets history; bit 0 also reallocates
 cache storage. No ABI size or new descriptor is required. Response state uses
 88 trailing bytes per cache tile (packed atomic byte updates), unused probe
 `normal.w`, and the unused upper half of `StoredPixel.delta`. Clear new/reused tile
 metadata, preserve response during reprojection, and keep confidence separate from
-sample counts. The exact original accumulation/scheduling paths remain under zero
-flags. The selected response refinement uses a 0.002 absolute detection floor
+sample counts. Zero flags select the reference accumulation and scheduling paths. The selected response refinement uses a 0.002 absolute detection floor
 and squared-confidence interpolation of fresh-sample weight (history endpoints
 64 and 3). Test motion and noise on the target GPU before changing defaults.
 
@@ -42,6 +42,42 @@ resampling active, compare ordered light-instance IDs and types per view.
 If that prefix also changed during a retained transition, set `options[3]`
 for one frame so `reservoir_reset` clears the previous hash keys. Cached
 radiance, probes and pixel history continue through that transition.
+
+### Secondary diffuse lighting
+
+Bits 4–5 select `improvements/multibounce_estimator`. Mode 0 retains the reference
+hit-only average and inverse survival gain. At 30% probability this amplified the
+extra indirect lighting about 3.26 times relative to tracing every continuation
+in two neutral lab views. Modes 1 and 2 keep the existing ray budget and store
+unboosted outgoing radiance times BRDF divided by the directional PDF.
+
+- Pass 13 leaves a zero direction for skipped rays. A traced miss has a unit
+  direction and negative distance. Count it as a black secondary sample. Ignore
+  a failed registration, an unattempted ray or an ineligible owner.
+- Pass 31 writes a pending sum and count for the parent cell. Pass 27 consumes
+  that batch on the next active update. An empty batch preserves history until
+  normal expiry or invalidation. Mode 1 uses the old blend for nonempty batches.
+  Mode 2 adds sums and counts before scaling both by the same factor to cap
+  evidence. Response limits still apply. The direct estimator is unchanged.
+- Resolve long primary connections once from the cache. Short all-hit primaries
+  use their own continuation divided by survival probability, including the
+  zero contribution for a skipped trial. Short single-owner primaries share
+  cached indirect light. Never add a separate short-secondary estimate to the
+  same complete cached path. Keep native and regional pass ordering identical.
+- Run `GODOT_AMD_GI_VALIDATE_BOUNCES=1` to check pending counts per active cell
+  and `GODOT_AMD_GI_VALIDATE_HITS=1` for all-hit membership. These read back GPU
+  data. Disable both for timing. Check means at 15%, 30%, 60%, 100% separately
+  from noise and the residual against a multi-bounce reference.
+
+### Direct-only lights
+
+See the [lab controls and deferred game integration](../validation/amd-gi/BOUNCE_LAB.md).
+
+Exclude lights with zero indirect energy in the AMD GI collector before building
+the analytic list. Preserve native light indices and shadows. Both Forward+
+stages must read the same feedback energy offsets as LightStorage (directional X,
+omni Y, spot Z, area W where supported), including zeros. Near-field lighting
+still reads the previous opaque pass even with diffuse hit feedback disabled.
 
 Paths are relative to the engine root. Abbreviated `shaders/`, `storage_rd/`
 and environment filenames in the table are under `servers/rendering/renderer_rd/`.
@@ -202,6 +238,30 @@ The render loop's dependency phases are:
    processing as selected, and produce glossy output.
 7. Run requested debug display/statistics passes. Disabled diagnostics must not
    add regular readbacks or scans.
+
+Near-field pass 39 uses signed UV radii in `frame.near_field.xy`, the live
+`near_field/sampling_mode` in Z and exposure enable in W. Mode 0 uses the
+original larger projection scale on both axes. Mode 1 uses 0.1 times each
+projection diagonal independently (20 cm radius, NDC to UV). Mode 2 also
+squares the two jittered fractions per side, covering 0–5 and 5–20 cm,
+and reconstructs distinct valid depth texel centers. Preserve the reference
+falloff, horizon integral and previous lighting weights. For HybridPiP use the
+parent projection, divide by crop extent once and check bounds in parent UV.
+A tap beyond the crop can still hit the other region. View 37 shows the
+visibility cone weight (white open), before temporal filtering. Switching
+does not invalidate the world cache or discard history.
+
+The default mode 3 keeps mode 2's sampling and local light sum. A single slice can tilt
+the direction and clip visibility even on an open plane. Evaluate the same
+slice without blockers analytically at horizons n ± π/2. For projected length
+L and signed angle n the reference weight is L(cos n + n sin n). The open
+moment in slice space is L times (4/3 sin n along the slice, 2/3 cos n toward
+the eye). Apply the same world rotation as the measured moment. Add measured
+minus open to the shading normal and unit visibility **before** normalization
+and clamping. A degenerate projection supplies no evidence of a blocker.
+This is a deliberate approximation for AMD's single-slice default. Avoid a
+scalar gain or a blanket bypass of blocker response. Keep both normal and
+regional variants covered by pass 39 tests. See the [lighting lab](../validation/amd-gi/BOUNCE_LAB.md).
 
 Capsaicin starts screen-probe and glossy rays on the rasterized triangle using
 its visibility buffer and barycentrics. Forward+ reconstructs a point from depth,

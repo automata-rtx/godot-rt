@@ -53,7 +53,9 @@ readback. An empty dictionary means no available diagnostics, including both
 reporting switches off. Top-level `frame` is the latest GI frame; `gpu.frame` is
 the sampled frame. `scene` describes transport candidates, while `collection`
 reports earlier collection exclusions. Each exclusion stage provides exact totals
-and up to 4096 detailed entries; collection entries include object IDs.
+and up to 4096 detailed entries. Collection entries include object IDs.
+`zero_indirect_energy` identifies direct-only lights omitted from the GI list.
+Those lights can still illuminate surfaces and cast shadows.
 
 GPU fields include occupied/active tiles, occupied/full buckets, sampled cells,
 64-bit sample sum, maximum count, valid/updated screen probes, valid retained probes,
@@ -111,7 +113,7 @@ without synchronous GPU readback. Do not use debug-view frames for performance A
 | 34 | Diffuse before denoising | This frame's reconstructed diffuse input before the final temporal/spatial denoiser. Already includes cached lighting and probe processing; NOT uncached ground truth. |
 | 35 | Diffuse after denoising | Final diffuse estimate, using the same display exposure as 34. Neither includes material response, direct lighting, ambient addition, or glossy reflections. |
 | 36 | Near-field lighting | Screen-space lighting contribution before final denoising. Inspect changing nearby surfaces and flashlight bounce. |
-| 37 | Near-field occlusion | Raw near-field occlusion amount: white = more occlusion, black = less. This is AMD's input, not VBAO or a literal final brightness multiplier. |
+| 37 | Near-field occlusion | Raw visibility before denoising. White is open, darker is more blocked. Missing surfaces also show black. This controls the probe lighting cone independently of VBAO. |
 
 For flashlight lag, switch between 34 and 35 while repeating the same on/off test.
 If both lag, delay already exists before the final denoiser. If only 35 lags,
@@ -148,8 +150,9 @@ coverage is green for valid evidence and red for missing evidence.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `near_field/sampling_mode` | `3` | Live. 0 original, 1 per-axis projection only, 2 per-axis with closer taps and invalid sample rejection, 3 stable cone using the same taps as 2. Mode 3 reduces angle-dependent dimming. Check small dark recesses. All modes make four attempts within a 20 cm radius. History stays live, so let it settle before comparing views 34–37. |
 | `screen_feedback` | `false` | Optional diffuse-hit feedback, effective only with multibounce off and compatible native indirect-light multipliers. Default near-field SSGI and reflection-hit feedback remain independent consumers of previous opaque lighting. |
-| `continuation_probability` | `0.3` | Probability of a secondary continuation; contributions are probability-compensated. Clamped 0.05-1. |
+| `continuation_probability` | `0.3` | Fraction of eligible continuations traced (0.05–1). Corrected cache modes average actual traces and compensate uncached samples only. See [estimators](amd-gi-improvements.md). |
 | `minimum_cell_size` | `0.1` | Minimum world-cache cell size; actual size also depends on distance, resolution, and FOV. |
 | `cache_bucket_exponent` | `14` | 2^exponent buckets, 16 tiles per bucket; range 8-14. Default 262144 tiles. Smaller caches save memory but increase overflow and missing coverage. |
 | `max_distance` | `1000000000` | AMD reference ray limit. Lower values are a nonbaseline quality tradeoff and do not reduce CPU scene collection. Only stored probe reprojection distance is capped at 65504. |

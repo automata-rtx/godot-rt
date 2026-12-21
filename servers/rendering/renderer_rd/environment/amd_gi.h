@@ -163,7 +163,7 @@ private:
 		float ambient[4]; // remaining ambient color, replace native ambient
 		float reflections[4]; // sample stride, probe roughness threshold, filter iterations, unused
 		uint32_t cache_config[4]; // bucket count, tiles/bucket, reserved
-		float near_field[4]; // projected radius, native projection axis signs, auto exposure enabled
+		float near_field[4]; // signed UV radii (xy), sampling mode, auto exposure enabled
 		float glossy[4]; // low roughness threshold, firefly low/high thresholds, exposure scale
 		uint32_t motion[4]; // swept bound count, all-hit updates, diffuse feedback, reserved
 		uint32_t emitters[4]; // emitter count, physical uvec4 offset, appended glossy queue offset, compact glossy dispatch

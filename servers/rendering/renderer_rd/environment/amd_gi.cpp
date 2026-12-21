@@ -49,6 +49,21 @@
 
 using namespace RendererRD;
 
+// Keep the 20 cm world radius and convert NDC offsets to UV. Regional
+// dispatches use the logical camera here and convert to crop UV in the shader.
+static void set_near_field_projection(float (&r_near_field)[4], const Projection &p_projection) {
+	const real_t x = p_projection.columns[0][0];
+	const real_t y = p_projection.columns[1][1];
+	if (r_near_field[2] == 0.0f) {
+		const float radius = 0.1f * MAX(Math::abs(x), Math::abs(y));
+		r_near_field[0] = SIGN(x) * radius;
+		r_near_field[1] = SIGN(y) * radius;
+	} else {
+		r_near_field[0] = 0.1f * x;
+		r_near_field[1] = 0.1f * y;
+	}
+}
+
 // world_space_restir.hlsl: separate spatial hash, not directional radiance cells.
 static constexpr uint32_t RESERVOIR_ENTRIES = 0x400000;
 static constexpr uint32_t RESERVOIR_BLOCKS = RESERVOIR_ENTRIES / 256;
@@ -210,7 +225,13 @@ static Vector<uint32_t> validation_active_cells(RID p_keys, uint32_t p_cells, ui
 static constexpr uint32_t AMD_GI_RAY_BYTES = 48;
 static constexpr uint32_t AMD_GI_RAY_WORDS = AMD_GI_RAY_BYTES / sizeof(uint32_t);
 
-static bool validate_multibounce(RID p_keys, uint32_t p_frame, RID p_owners, RID p_primary, RID p_secondary, uint32_t p_cells, uint32_t p_rays, bool p_all_hits, uint32_t p_active_rays = UINT32_MAX) {
+static bool is_traced_miss(const uint32_t *p_ray, float p_distance) {
+	float direction[3];
+	memcpy(direction, p_ray + 4, sizeof(direction));
+	return p_distance < 0 && Vector3(direction[0], direction[1], direction[2]).length_squared() > 0.5f;
+}
+
+static bool validate_multibounce(RID p_keys, uint32_t p_frame, RID p_owners, RID p_primary, RID p_secondary, RID p_pending, uint32_t p_cells, uint32_t p_rays, bool p_all_hits, bool p_count_misses, uint32_t p_active_rays = UINT32_MAX) {
 	ERR_FAIL_COND_V(p_rays == 0 || (p_active_rays != UINT32_MAX && p_active_rays > p_rays), false);
 	const uint32_t active_rays = MIN(p_active_rays, p_rays);
 	RD *rd = RD::get_singleton();
@@ -221,8 +242,17 @@ static bool validate_multibounce(RID p_keys, uint32_t p_frame, RID p_owners, RID
 	const uint32_t *owners = reinterpret_cast<const uint32_t *>(owner_bytes.ptr());
 	const uint32_t *primary = reinterpret_cast<const uint32_t *>(primary_bytes.ptr());
 	const uint32_t *secondary = reinterpret_cast<const uint32_t *>(secondary_bytes.ptr());
-	uint32_t primary_count = 0, secondary_cells = 0, secondary_hits = 0;
-	for (uint32_t cell : validation_active_cells(p_keys, p_cells, p_frame)) {
+	const Vector<uint32_t> active_cells = validation_active_cells(p_keys, p_cells, p_frame);
+	// Pass 31 leaves this batch pending until the next tile update. Independently
+	// count its expected samples, including misses, in both ownership modes.
+	const Vector<uint8_t> pending = rd->buffer_get_data(p_pending);
+	ERR_FAIL_COND_V(pending.size() != int64_t(p_cells / 85) * 64 * 16, false);
+	const uint32_t *updates = reinterpret_cast<const uint32_t *>(pending.ptr());
+	Vector<uint32_t> expected;
+	expected.resize_initialized(p_cells);
+	uint32_t *counts = expected.ptrw();
+	uint32_t primary_count = 0, secondary_cells = 0, secondary_hits = 0, misses = 0;
+	for (uint32_t cell : active_cells) {
 		uint32_t owner = owners[cell];
 		if (owner == UINT32_MAX) {
 			continue;
@@ -245,15 +275,26 @@ static bool validate_multibounce(RID p_keys, uint32_t p_frame, RID p_owners, RID
 		float distance;
 		memcpy(&distance, secondary + ray * AMD_GI_RAY_WORDS + 3, sizeof(float));
 		ERR_FAIL_COND_V(!Math::is_finite(distance), false);
-		if (distance < 0.0f) {
+		const bool miss = is_traced_miss(secondary + ray * AMD_GI_RAY_WORDS, distance);
+		if (distance < 0.0f && !miss) {
 			continue;
 		}
 		uint32_t parent = primary[ray * AMD_GI_RAY_WORDS + 7];
 		ERR_FAIL_COND_V(parent >= p_cells || (!p_all_hits && owners[parent] != ray), false);
-		secondary_hits++;
+		if (miss) {
+			misses++;
+			counts[parent] += p_count_misses;
+		} else {
+			secondary_hits++;
+			counts[parent] += secondary[ray * AMD_GI_RAY_WORDS + 7] != UINT32_MAX;
+		}
 	}
-	ERR_FAIL_COND_V(secondary_hits > primary_count, false);
-	print_line(vformat("AMD GI multibounce validation: primary=%d secondary_hits=%d secondary_cells=%d", primary_count, secondary_hits, secondary_cells));
+	for (uint32_t cell : active_cells) {
+		const uint32_t count = updates[(cell / 85 * 64 + cell % 85) * 4 + 3];
+		ERR_FAIL_COND_V_MSG(count != counts[cell], false, vformat("AMD GI pending indirect count mismatch: cell=%d expected=%d actual=%d", cell, counts[cell], count));
+	}
+	ERR_FAIL_COND_V(secondary_hits + misses > primary_count, false);
+	print_line(vformat("AMD GI multibounce validation: primary=%d secondary_hits=%d secondary_cells=%d misses=%d", primary_count, secondary_hits, secondary_cells, misses));
 	return true;
 }
 
@@ -319,7 +360,7 @@ static bool diagnostic_hits_enabled() {
 	return enabled;
 }
 
-static bool validate_hit_updates(RID p_keys, uint32_t p_frame, RID p_owners, RID p_samples, RID p_updates, RID p_primary, RID p_secondary, uint32_t p_cells, uint32_t p_rays, bool p_multibounce, uint32_t p_active_rays = UINT32_MAX) {
+static bool validate_hit_updates(RID p_keys, uint32_t p_frame, RID p_owners, RID p_samples, RID p_updates, RID p_primary, RID p_secondary, uint32_t p_cells, uint32_t p_rays, bool p_multibounce, bool p_count_misses, uint32_t p_active_rays = UINT32_MAX) {
 	ERR_FAIL_COND_V(p_rays == 0 || (p_active_rays != UINT32_MAX && p_active_rays > p_rays), false);
 	const uint32_t active_rays = MIN(p_active_rays, p_rays);
 	RD *rd = RD::get_singleton();
@@ -381,7 +422,8 @@ static bool validate_hit_updates(RID p_keys, uint32_t p_frame, RID p_owners, RID
 				memcpy(&indirect_count, samples + id * 12 + 7, sizeof(float));
 				float distance;
 				memcpy(&distance, secondary + id * AMD_GI_RAY_WORDS + 3, sizeof(float));
-				bool continued = distance >= 0 && secondary[id * AMD_GI_RAY_WORDS + 7] != UINT32_MAX;
+				const bool traced_miss = is_traced_miss(secondary + id * AMD_GI_RAY_WORDS, distance);
+				const bool continued = (distance >= 0 && secondary[id * AMD_GI_RAY_WORDS + 7] != UINT32_MAX) || (p_count_misses && traced_miss);
 				ERR_FAIL_COND_V_MSG(indirect_count != (continued ? 1.0f : 0.0f), false, vformat("AMD GI continuation membership mismatch: hit=%d query_distance=%.9f cell=%d indirect_count=%f", id, distance, secondary[id * AMD_GI_RAY_WORDS + 7], indirect_count));
 			}
 			primary_count += id < p_rays;
@@ -1277,7 +1319,8 @@ bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<R
 	const uint32_t improvements = uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/responsive_history"))) |
 			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/demand_scheduling"))) << 1) |
 			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/cache_transitions"))) << 2) |
-			(uint32_t(retain_emitter_history) << 3);
+			(uint32_t(retain_emitter_history) << 3) |
+			(uint32_t(CLAMP(int(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/multibounce_estimator")), 0, 2)) << 4);
 	Ref<ViewData> data;
 	if (p_buffers->has_custom_data(RB_SCOPE_AMD_GI)) {
 		data = p_buffers->get_custom_data(RB_SCOPE_AMD_GI);
@@ -1408,9 +1451,8 @@ bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<R
 		frame.previous_eye[axis] = data->previous_camera.origin[axis];
 		frame.previous_forward[axis] = -data->previous_camera.basis.get_column(2)[axis];
 	}
-	frame.near_field[0] = 0.1f * MAX(Math::abs(p_projection.columns[0][0]), Math::abs(p_projection.columns[1][1]));
-	frame.near_field[1] = SIGN(p_projection.columns[0][0]);
-	frame.near_field[2] = SIGN(p_projection.columns[1][1]);
+	frame.near_field[2] = CLAMP(int(GLOBAL_GET("rendering/global_illumination/amd_gi/near_field/sampling_mode")), 0, 3);
+	set_near_field_projection(frame.near_field, p_projection);
 	frame.near_field[3] = p_environment.auto_exposure.is_valid();
 	frame.glossy[0] = reflection_trace_roughness;
 	frame.glossy[1] = firefly_low;
@@ -2166,7 +2208,7 @@ bool AMDGI::finish_render_context(RenderContext &r_context) {
 		ERR_FAIL_COND_V(joined != work[0], false);
 	}
 	if (validate_hits && cache_all_hits) {
-		ERR_FAIL_COND_V(!validate_hit_updates(data->world->keys, push.frame, data->world->owners, r_context.batch_data.is_valid() ? r_context.batch_data->hit_samples : data->hit_samples, data->world->direct_updates, r_context.batch_data.is_valid() ? r_context.batch_data->rays : data->rays, r_context.batch_data.is_valid() ? r_context.batch_data->secondary_rays : data->secondary_rays, cells, r_context.batch_data.is_valid() ? r_context.batch_data->capacity : ray_count, multibounce, active_ray_count), false);
+		ERR_FAIL_COND_V(!validate_hit_updates(data->world->keys, push.frame, data->world->owners, r_context.batch_data.is_valid() ? r_context.batch_data->hit_samples : data->hit_samples, data->world->direct_updates, r_context.batch_data.is_valid() ? r_context.batch_data->rays : data->rays, r_context.batch_data.is_valid() ? r_context.batch_data->secondary_rays : data->secondary_rays, cells, r_context.batch_data.is_valid() ? r_context.batch_data->capacity : ray_count, multibounce, (improvements & 48u) != 0, active_ray_count), false);
 	}
 	// Synchronous diagnostic only: distinguish spatial noise from lost history.
 	static const bool trace_glossy_history = !OS::get_singleton()->get_environment("GODOT_AMD_GI_TRACE_REFLECTION_HISTORY").is_empty();
@@ -2191,7 +2233,7 @@ bool AMDGI::finish_render_context(RenderContext &r_context) {
 		ERR_FAIL_COND_V(!validate_reflections(data->reflection_samples, reflection_size.x * reflection_size.y, data->queues, frame.emitters[2], reflection_compaction), false);
 	}
 	if (validate_bounces && multibounce) {
-		ERR_FAIL_COND_V(!validate_multibounce(data->world->keys, push.frame, data->world->owners, r_context.batch_data.is_valid() ? r_context.batch_data->rays : data->rays, r_context.batch_data.is_valid() ? r_context.batch_data->secondary_rays : data->secondary_rays, cells, r_context.batch_data.is_valid() ? r_context.batch_data->capacity : ray_count, cache_all_hits, active_ray_count), false);
+		ERR_FAIL_COND_V(!validate_multibounce(data->world->keys, push.frame, data->world->owners, r_context.batch_data.is_valid() ? r_context.batch_data->rays : data->rays, r_context.batch_data.is_valid() ? r_context.batch_data->secondary_rays : data->secondary_rays, data->world->indirect_cache[1], cells, r_context.batch_data.is_valid() ? r_context.batch_data->capacity : ray_count, cache_all_hits, (improvements & 48u) != 0, active_ray_count), false);
 	}
 	static const bool validate_reservoirs = !OS::get_singleton()->get_environment("GODOT_AMD_GI_VALIDATE_RESERVOIRS").is_empty();
 	if (validate_reservoirs && light_resampling) {
@@ -2271,9 +2313,7 @@ void AMDGI::configure_batch_contexts(RenderContext *p_contexts, const RegionInpu
 		// probes keep their actual angular density, including half-axis regions.
 		const float density_scale = MAX(float(p_parent.output_size.x) * p_regions[region].parent_uv_rect.size.x / context.size.x, float(p_parent.output_size.y) * p_regions[region].parent_uv_rect.size.y / context.size.y);
 		context.frame.settings[1] = angular * density_scale;
-		context.frame.near_field[0] = 0.1f * MAX(Math::abs(p_parent.projection.columns[0][0]), Math::abs(p_parent.projection.columns[1][1]));
-		context.frame.near_field[1] = SIGN(p_parent.projection.columns[0][0]);
-		context.frame.near_field[2] = SIGN(p_parent.projection.columns[1][1]);
+		set_near_field_projection(context.frame.near_field, p_parent.projection);
 		context.frame.options[3] = p_reset_reservoirs;
 		for (uint32_t slot = 0; slot < 2; slot++) {
 			const uint32_t source = slot == 0 ? region : (p_count == 2 ? 1 - region : region);

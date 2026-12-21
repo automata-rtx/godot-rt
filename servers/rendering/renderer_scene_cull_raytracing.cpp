@@ -520,6 +520,12 @@ void RendererSceneCull::_collect_raytracing_scene(Scenario *scenario, const Rend
 					return true; // Keep one overflow entry so the renderer rejects the scene.
 				}
 				if (instance->base_type == RSE::INSTANCE_LIGHT) {
+					// A direct-only flash must not change the GI light list or invalidate
+					// its history. Native lighting and RT shadows keep their own lists.
+					if (source_materials && RSG::light_storage->light_get_param(instance->base, RSE::LIGHT_PARAM_INDIRECT_ENERGY) == 0.0f) {
+						record_exclusion(instance, "zero_indirect_energy");
+						return false;
+					}
 					lights.push_back(static_cast<InstanceLightData *>(instance->base_data)->instance);
 				} else if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
 					// Match the authored GI participation flag. Ordinary geometry

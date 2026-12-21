@@ -57,7 +57,7 @@ def variants():
                 f"AMD_GI_PASS={i} AMD_GI_DIAGNOSTIC_REFLECTION AMD_GI_DIAGNOSTIC_HITS"
                 " AMD_GI_DIAGNOSTIC_SOURCE AMD_GI_VALIDATE_LIGHT_GRID"
             )
-        if i in (10, 18, 32, 59):
+        if i in (10, 13, 18, 27, 31, 32, 39, 59):
             yield "amd_gi", "comp", f"AMD_GI_PASS={i} AMD_GI_REGIONAL_BATCH"
     for mode in (
         "", "USE_MULTIVIEW", "MODE_RENDER_DEPTH MODE_RENDER_MATERIAL", "MODE_RENDER_DEPTH MODE_RENDER_SDF",
