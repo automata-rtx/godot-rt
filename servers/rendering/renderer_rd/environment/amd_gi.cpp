@@ -1955,9 +1955,20 @@ bool AMDGI::dispatch_render_passes(RenderContext &r_context, uint32_t p_first_pa
 		} else if (pass >= RESERVOIR_SCAN && pass <= RESERVOIR_SCAN_TOP) {
 			uint32_t groups = pass == RESERVOIR_SCAN ? RESERVOIR_BLOCKS : (pass == RESERVOIR_SCAN_BLOCKS ? RESERVOIR_TOP_BLOCKS : 1);
 			rd->compute_list_dispatch(list, groups, 1, 1);
+		} else if (pass == COMPACT_PROBES) {
+			rd->compute_list_dispatch(list, (update_count + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(list);
+			push.samples = 1;
+			rd->compute_list_set_push_constant(list, &push, sizeof(push));
+			rd->compute_list_dispatch(list, 1, 1, 1);
+			push.samples = 0;
+		} else if (pass == GATHER_PROBES) {
+			rd->compute_list_dispatch(list, (update_count + 63) / 64, 1, 1);
+		} else if (pass == FILTER_X || pass == FILTER_Y) {
+			rd->compute_list_dispatch_indirect(list, data->work, 16);
 		} else if (pass == REFLECTION_TRACE && reflection_compaction) {
 			rd->compute_list_dispatch_indirect(list, data->queues, 16 + frame.emitters[2] * 4);
-		} else if (pass == REFLECTION_BUILD_DISPATCH || pass == ORDER_CACHED || pass == COMPACT_PROBES) {
+		} else if (pass == REFLECTION_BUILD_DISPATCH || pass == ORDER_CACHED) {
 			rd->compute_list_dispatch(list, 1, 1, 1);
 		} else if (pass == BIN_CACHED) {
 			rd->compute_list_dispatch(list, (probe_count + 63) / 64, 1, 1);
@@ -1991,7 +2002,7 @@ bool AMDGI::dispatch_render_passes(RenderContext &r_context, uint32_t p_first_pa
 			rd->compute_list_dispatch_indirect(list, world_work, 16);
 		} else if (pass == PREPARE || pass == ALLOCATE || pass == REGISTER || pass == ALLOCATE_SECONDARY || pass == REGISTER_SECONDARY || pass == RESOLVE || (regional_batch && pass == TRACE)) {
 			rd->compute_list_dispatch_indirect(list, data->work, 16);
-		} else if (pass == SELECT || pass == GATHER_PROBES || pass == TRACE) {
+		} else if (pass == SELECT || pass == TRACE) {
 			rd->compute_list_dispatch(list, update_count, 1, 1);
 		} else {
 			rd->compute_list_dispatch(list, probe_count, 1, 1);
