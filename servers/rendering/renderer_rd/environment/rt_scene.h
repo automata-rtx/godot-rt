@@ -105,12 +105,13 @@ private:
 	// slots; the aggregate remains order-independent, like the original path.
 	LocalVector<PreparedInstance> prepared_instances;
 	void _reconstruct_instances(RaytracingGeometry &p_geometry, const LocalVector<InstanceData> &p_instances, LocalVector<RD::AccelerationStructureInstance> &r_instances);
-	void _pack_prepared_instances();
+	uint32_t _pack_prepared_instances();
 
 	// The top level structure only has to be rebuilt when what it describes
 	// changes. A frame where nothing moved and nothing was built rebuilds it for
 	// the same answer, and that is a device buffer upload plus a real build.
 	uint32_t tlas_contents_hash = 0;
+	uint32_t tlas_layout_hash = 0;
 	// Whether the structure currently holds a successful build, which outlives a
 	// frame; tlas_valid says only whether this frame may trace against it.
 	bool tlas_built = false;

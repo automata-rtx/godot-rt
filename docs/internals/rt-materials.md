@@ -96,7 +96,7 @@ The GI TLAS compares the exact ordered instance fields and per-surface geometry 
 
 The GI allocation includes `ALLOW_UPDATE`. RenderingDevice additionally checks a submitted prior build, matching nonzero instance count and all-active lists; otherwise the request falls back to a full build. Scratch storage covers both build and update requirements. Vulkan uses the same AS for source/destination in update mode, with graph-visible AS read/write dependencies. Other driver interface signatures match, without claiming their RT support has expanded.
 
-`acceleration_structure_is_valid()` establishes resource ownership, **not** current TLAS contents. Preserve successful-build snapshots, native dependency tracking and lifetime-bound Vulkan buffer-address caching. The shadow branch makes its own refit decision. Pose changes still require fresh BLAS work.
+`acceleration_structure_is_valid()` establishes resource ownership, **not** current TLAS contents. Preserve successful-build snapshots, native dependency tracking and lifetime-bound Vulkan buffer-address caching. The shadow TLAS has its [own order-independent refit policy](rt-shadows.md). Pose changes still require fresh BLAS work.
 
 Both GI and shadows also use [shared CPU submission reuse](shared-raytracing.md)
 inside RenderingDevice. Retained native instance bytes and BLAS dependencies
