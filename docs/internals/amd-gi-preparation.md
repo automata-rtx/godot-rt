@@ -51,9 +51,11 @@ Checkpoint requests survive an in-flight save and retry on subsequent frames.
 Disk writes use a process-specific temporary file and rename only after flushing.
 Keep a completed `.previous` copy because Windows' generic directory rename is
 remove-then-move; load the previous copy if interruption left the main file absent.
-Cache-save failures permit another attempt. Shutdown releases the RD mutex while
-joining a save task that needs that mutex to serialize the cache. Preserve the
-existing device/cache validation on load; this is not cross-device portability.
+The worker copies and hashes the Vulkan cache without holding the device mutex.
+Only one save may run at a time. Skip size queries during that save and join it
+before freeing the cache. Shutdown must release the device mutex while joining
+because a failed save takes that mutex to mark the cache for retry. Keep Vulkan's
+internally synchronized cache and preserve the device/cache checks on load.
 Only fixed-frame image fixture launchers set
 `GODOT_AMD_GI_FIXTURE_WAIT_FOR_PIPELINES=1`. Leave it unset for timing and for
 tests of loading, material transitions or asynchronous recovery.

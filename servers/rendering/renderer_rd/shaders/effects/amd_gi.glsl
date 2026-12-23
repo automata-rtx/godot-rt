@@ -1775,11 +1775,18 @@ uvec2 blend_hit_samples(uint cell, bool indirect, uvec2 old, uvec3 sum, uint cou
 	vec4 history = gi_cache_unpack(old);
 	vec4 update = vec4(vec3(sum) / 1000.0, float(count));
 	float maximum_count = frame.tuning.x;
+	float spatial_count = 0.0;
 	if ((frame.options.z & 1u) != 0u && count > 0u) {
-		uint state = history.w > 0.0 ? gi_response_update(gi_cache_response(cell, indirect), luma(history.rgb / max(history.w, 1.0)), luma(update.rgb / update.w)) : 0u;
+		// Sparse secondary observations keep their original threshold and streak.
+		float sensitivity = !indirect && (frame.options.z & 128u) != 0u ? 0.14 : 0.0;
+		uint state = history.w > 0.0 ? gi_response_update(gi_cache_response(cell, indirect),
+				luma(history.rgb / max(history.w, 1.0)), luma(update.rgb / update.w), sensitivity) : 0u;
 		gi_store_cache_response(cell, indirect, state);
-		// Reduce actual evidence before accumulation. Do not preserve a large
-		// count while replacing its mean with an insufficiently sampled value.
+		// Only a multi-hit direct batch may retain its original spatial support.
+		// Compute the temporal mean with the normal response limit first.
+		if ((frame.options.z & 1024u) != 0u && !indirect && count >= 2u && history.w > 0.0) {
+			spatial_count = min(history.w + update.w, maximum_count);
+		}
 		float limit = mix(frame.tuning.x, 3.0, gi_response_confidence(state));
 		history *= min(1.0, limit / max(history.w, 1.0));
 		maximum_count = min(maximum_count, limit + 1.0);
@@ -1790,7 +1797,12 @@ uvec2 blend_hit_samples(uint cell, bool indirect, uvec2 old, uvec3 sum, uint cou
 		vec4 total = history + update;
 		return gi_cache_pack(total * min(1.0, maximum_count / total.w));
 	}
-	return gi_cache_pack(gi_cache_accumulate(history, update, maximum_count));
+	vec4 filtered = gi_cache_accumulate(history, update, maximum_count);
+	if (spatial_count > filtered.w && filtered.w > 0.0) {
+		// Scale sum and count together for mip lookup and parent weighting.
+		filtered *= spatial_count / filtered.w;
+	}
+	return gi_cache_pack(filtered);
 }
 
 void update_indirect(uint cell);
@@ -1979,7 +1991,10 @@ void resolve_probe(uint slot, uint lane) {
 			vec4 evidence = response_sum[0];
 			uint state = uint(probes.data[probe].normal.w);
 			if (evidence.w >= 8.0) {
-				state = gi_response_update(state, evidence.y / evidence.w, evidence.x / evidence.w);
+				// Aggregate probe energy fluctuates more than cached direct lighting.
+				// Require at least a quarter of the angular bins and a larger shift.
+				float sensitivity = (frame.options.z & 128u) != 0u && evidence.w >= 16.0 ? 0.25 : 0.0;
+				state = gi_response_update(state, evidence.y / evidence.w, evidence.x / evidence.w, sensitivity);
 			}
 			uint propagated = uint(round(evidence.z / 64.0 * 15.0));
 			state = (max(state >> 4u, propagated) << 4u) | (state & 15u);
@@ -2006,44 +2021,75 @@ vec4 filter_source(uint id) {
 }
 uint closest_probe(ivec2 pixel, ivec2 offset);
 float gi_view_depth(vec3 position);
+// The workgroup shares one probe's six spatial taps. Keep direction-dependent
+// rejection and the running distance average in the original order per lane.
+struct FilterNeighbor {
+	vec3 position;
+	uint index;
+	vec3 normal;
+	float weight;
+	float color_weight;
+};
+shared FilterNeighbor filter_neighbors[6];
+shared vec3 filter_directions[64];
 void filter_probe(uint probe, uint lane) {
 	uint id = probe * 64u + lane;
 	Probe center = probes.data[probe];
 	vec4 value = filter_source(id);
 	float weight = 1.0;
-	if (center.position.w > 0.0 && center.state.z == params.padding) {
-		vec3 direction = basis(center.normal.xyz) * hemi_direction((vec2(lane % 8u, lane / 8u) + 0.5) / 8.0);
-		ivec2 seed = ivec2(center.state.xy);
-		for (int i = 0; i < 6; i++) {
-			int step = (((i & 1) << 1) - 1) * ((i >> 1) + 1);
-			uint other = closest_probe(seed, pass_id == PASS_FILTER_X ? ivec2(step, 0) : ivec2(0, step));
-			if (other == INVALID) {
-				continue;
-			}
+	float color_weight = 1.0;
+	bool active_probe = center.position.w > 0.0 && center.state.z == params.padding;
+	// The same 8x8 local direction table is used for every neighbor.
+	vec3 local_direction = hemi_direction((vec2(lane % 8u, lane / 8u) + 0.5) / 8.0);
+	filter_directions[lane] = local_direction;
+	if (active_probe && lane < 6u) {
+		int i = int(lane);
+		int step = (((i & 1) << 1) - 1) * ((i >> 1) + 1);
+		uint other = closest_probe(ivec2(center.state.xy), pass_id == PASS_FILTER_X ? ivec2(step, 0) : ivec2(0, step));
+		filter_neighbors[i].index = INVALID;
+		if (other != INVALID) {
 			Probe neighbor = probes.data[other];
-			if (neighbor.position.w == 0.0 || dot(direction, neighbor.normal.xyz) < 0.0) {
-				continue;
+			if (neighbor.position.w != 0.0 && abs(dot(neighbor.position.xyz - center.position.xyz, center.normal.xyz)) <= footprint(center.position.xyz)) {
+				float depth = gi_view_depth(center.position.xyz);
+				float w = pow(clamp(1.0 - abs(gi_view_depth(neighbor.position.xyz) - depth) / depth, 0.0, 1.0), 8.0);
+				float color_w = w;
+				if (neighbor.state.z != params.padding && (frame.options.z & 513u) == 513u) {
+					float change = gi_response_confidence(uint(center.normal.w));
+					color_w *= 1.0 - 0.65 * smoothstep(0.25, 0.85, change);
+				}
+				filter_neighbors[i] = FilterNeighbor(neighbor.position.xyz, other, neighbor.normal.xyz, w, color_w);
 			}
-			if (abs(dot(neighbor.position.xyz - center.position.xyz, center.normal.xyz)) > footprint(center.position.xyz)) {
+		}
+	}
+	barrier();
+	if (active_probe) {
+		vec3 direction = basis(center.normal.xyz) * local_direction;
+		for (int i = 0; i < 6; i++) {
+			FilterNeighbor neighbor = filter_neighbors[i];
+			if (neighbor.index == INVALID || dot(direction, neighbor.normal) < 0.0) {
 				continue;
 			}
 			uint cell = angular_index(direction, neighbor.normal.xyz);
-			vec4 sample_value = filter_source(other * 64u + cell);
-			vec3 sample_direction = basis(neighbor.normal.xyz) * hemi_direction((vec2(cell % 8u, cell / 8u) + 0.5) / 8.0);
+			vec4 sample_value = filter_source(neighbor.index * 64u + cell);
+			vec3 sample_direction = basis(neighbor.normal.xyz) * filter_directions[cell];
 			float hit_distance = min(value.w / weight, sample_value.w);
 			vec3 hit = neighbor.position.xyz + sample_direction * hit_distance;
 			if (dot(normalize(hit - center.position.xyz), direction) < 0.9980267284) {
 				continue;
 			}
-			float w = pow(clamp(1.0 - abs(gi_view_depth(neighbor.position.xyz) - gi_view_depth(center.position.xyz)) / gi_view_depth(center.position.xyz), 0.0, 1.0), 8.0);
-			value += vec4(gi_denoiser_remove_nans(vec4(sample_value.rgb, 0)).rgb, hit_distance) * w;
+			float w = neighbor.weight;
+			float color_w = neighbor.color_weight;
+			value.rgb += gi_denoiser_remove_nans(vec4(sample_value.rgb, 0)).rgb * color_w;
+			color_weight += color_w;
+			value.w += hit_distance * w;
 			weight += w;
 		}
 	}
+	uvec2 filtered = pack_probe_radiance(vec4(value.rgb / color_weight, value.w / weight));
 	if (pass_id == PASS_FILTER_X) {
-		scratch.data[id] = pack_probe_radiance(value / weight);
+		scratch.data[id] = filtered;
 	} else {
-		radiance.data[id] = pack_probe_radiance(value / weight);
+		radiance.data[id] = filtered;
 	}
 }
 void project_probe(uint probe, uint lane) {
@@ -2294,6 +2340,7 @@ void reproject_pixel(ivec2 pixel, uint id) {
 	bool sky = current.position.w == 0.0;
 	vec4 lighting = vec4(0);
 	float delta = 0.0, weight = 0.0;
+	float trend = 0.0;
 	// Native previous-surface data supplies Godot's velocity-based previous UV.
 	// AMD's world-space history rejection below compares CURRENT world position.
 	vec3 previous_position = previous_surface(pixel, current.position.xyz);
@@ -2321,6 +2368,9 @@ void reproject_pixel(ivec2 pixel, uint id) {
 					float w = clamp(1.0 - length(vec2(tap) + 0.5 - uv * vec2(params.size)) * 0.707107, 0.0, 1.0);
 					lighting += old.color * w;
 					delta += old.normal_delta.w * w;
+					if ((frame.options.z & 64u) != 0u) {
+						trend += old.response * w;
+					}
 					weight += w;
 				}
 			}
@@ -2331,9 +2381,17 @@ void reproject_pixel(ivec2 pixel, uint id) {
 			lighting = gi_denoiser_remove_nans(lighting / weight);
 		}
 	}
+	// The upper half of StoredPixel.delta carries probe confidence up to
+	// reprojection. History can reuse it for the signed lighting trend.
+	if ((frame.options.z & 64u) != 0u) {
+		trend = weight > 0.0 ? trend / weight : 0.0;
+	}
 	float blur_mask;
 	vec2 current_uv = (vec2(pixel) + 0.5) / vec2(params.size);
-	current.color = gi_denoiser_accumulate(current.color, lighting, parent_screen_uv(current_uv), sky, previous_uv_valid, current.response, delta, blur_mask);
+	current.color = gi_denoiser_accumulate(current.color, lighting, parent_screen_uv(current_uv), sky, previous_uv_valid, current.response, trend, delta, blur_mask);
+	if ((frame.options.z & 64u) != 0u) {
+		current.response = trend;
+	}
 	current.color = gi_cache_unpack(gi_cache_pack(current.color));
 	current.normal_delta.w = unpackHalf2x16(packHalf2x16(vec2(delta, 0))).x;
 	pixels.data[id] = pack_pixel(current);

@@ -223,6 +223,8 @@ static Vector<uint32_t> validation_active_cells(RID p_keys, uint32_t p_cells, ui
 
 // Two vec4 fields and packed visibility in RayRecord. StoredReflection is 64 bytes with half direction, color and deviation.
 static constexpr uint32_t AMD_GI_RAY_BYTES = 48;
+// std430 ReflectionHistory contains two uvec2 fields, distinct from the trace samples.
+static constexpr uint32_t AMD_GI_REFLECTION_HISTORY_BYTES = 16;
 static constexpr uint32_t AMD_GI_RAY_WORDS = AMD_GI_RAY_BYTES / sizeof(uint32_t);
 
 static bool is_traced_miss(const uint32_t *p_ray, float p_distance) {
@@ -1320,7 +1322,12 @@ bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<R
 			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/demand_scheduling"))) << 1) |
 			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/cache_transitions"))) << 2) |
 			(uint32_t(retain_emitter_history) << 3) |
-			(uint32_t(CLAMP(int(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/multibounce_estimator")), 0, 2)) << 4);
+			(uint32_t(CLAMP(int(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/multibounce_estimator")), 0, 2)) << 4) |
+			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/coherent_denoising"))) << 6) |
+			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/sustained_response"))) << 7) |
+			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/faster_diffuse_filter"))) << 8) |
+			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/probe_freshness"))) << 9) |
+			(uint32_t(bool(GLOBAL_GET("rendering/global_illumination/amd_gi/improvements/preserve_cache_detail"))) << 10);
 	Ref<ViewData> data;
 	if (p_buffers->has_custom_data(RB_SCOPE_AMD_GI)) {
 		data = p_buffers->get_custom_data(RB_SCOPE_AMD_GI);
@@ -1354,7 +1361,7 @@ bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<R
 		const uint32_t reflection_bytes = reflections ? reflection_size.x * reflection_size.y * 64 : 16;
 		data->reflection_samples = rd->storage_buffer_create(reflection_bytes);
 		for (int i = 0; i < 2; i++) {
-			data->reflection_history[i] = rd->storage_buffer_create(reflections ? size.x * size.y * 64 : 16);
+			data->reflection_history[i] = rd->storage_buffer_create(reflections ? size.x * size.y * AMD_GI_REFLECTION_HISTORY_BYTES : 16);
 		}
 		data->frame_uniform = rd->uniform_buffer_create(sizeof(FrameUniform) + (regional_batch ? sizeof(BatchUniform) : 0));
 		if (diagnostic_source_enabled() || reflection_diagnostic_config().enabled) {
@@ -2212,18 +2219,20 @@ bool AMDGI::finish_render_context(RenderContext &r_context) {
 	}
 	// Synchronous diagnostic only: distinguish spatial noise from lost history.
 	static const bool trace_glossy_history = !OS::get_singleton()->get_environment("GODOT_AMD_GI_TRACE_REFLECTION_HISTORY").is_empty();
-	if (trace_glossy_history && reflections) {
+	if (trace_glossy_history && reflections && reflection_mode != 2) {
 		const Vector<uint8_t> bytes = rd->buffer_get_data(data->reflection_history[index]);
-		ERR_FAIL_COND_V(bytes.size() != int64_t(size.x) * size.y * 64, false);
+		ERR_FAIL_COND_V(bytes.size() != int64_t(size.x) * size.y * AMD_GI_REFLECTION_HISTORY_BYTES, false);
 		uint32_t glossy = 0, fresh = 0;
 		double total = 0.0;
 		for (int64_t pixel = 0; pixel < size.x * size.y; pixel++) {
-			float sample[20];
-			unpack_reflection_sample(bytes.ptr() + pixel * 64, sample);
-			if (sample[3] >= 0.0f && sample[3] < 0.5f) {
+			const uint8_t *record = bytes.ptr() + pixel * AMD_GI_REFLECTION_HISTORY_BYTES;
+			float roughness;
+			memcpy(&roughness, record + 8, sizeof(roughness));
+			if (roughness >= 0.0f && roughness < 0.5f) {
+				const float count = Math::half_to_float(reinterpret_cast<const uint16_t *>(record)[3]);
 				glossy++;
-				fresh += sample[15] <= 1.01f;
-				total += sample[15];
+				fresh += count <= 1.01f;
+				total += count;
 			}
 		}
 		print_line(vformat("AMD GI glossy history: frame=%d pixels=%d fresh=%d mean=%f", data->frame, glossy, fresh, glossy ? total / glossy : 0.0));

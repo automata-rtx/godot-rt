@@ -1,6 +1,6 @@
 # AMD GI implementation and rebuild contracts
 
-The AMD GI 4.8 branch includes the shared RT core through the startup fix `1ace1e1a8f`, based on Godot 4.8 stable `6b1d9928da`. Read [shared geometry](shared-raytracing.md), [native material integration](rt-materials.md) and [preparation](amd-gi-preparation.md) for their respective ownership rules. See [setup and defaults](../../GodotForkDocs/features/amd-gi.md) for project configuration.
+The AMD GI 4.8 branch includes the shared RT core through the Forward+ pairing update `5265c8dd42`, based on Godot 4.8 stable `6b1d9928da`. Read [shared geometry](shared-raytracing.md), [native material integration](rt-materials.md) and [preparation](amd-gi-preparation.md) for their respective ownership rules. See [setup and defaults](../../GodotForkDocs/features/amd-gi.md) for project configuration.
 
 The standalone GI branch uses native shadows. The combined build integrates its RT shadow sibling and HybridPiP. Keep one mesh cache, one update scope and separate TLAS objects. Both consumers use `RaytracingGeometry::ray_query_hit_range()` for query-only instances. Regional rendering requires the stricter `AMDGI::is_regional_supported()` limits and a prepared GI material set. Preserve the shared batch and the per-region histories when integrating the scheduler.
 
@@ -22,8 +22,8 @@ reference to Godot. Keep the original comparison modes available.
 ## Source map
 
 The owner-authorized [improvement experiments](../../GodotForkDocs/features/amd-gi-improvements.md)
-use `FrameUniform.options[2]` bits 0–5; `options[1]` remains the reflection-enable
-flag. Bit 3 defaults on and bits 0–2 default off. Toggling a bit resets history; bit 0 also reallocates
+use `FrameUniform.options[2]` bits 0â€“6; `options[1]` remains the reflection-enable
+flag. Bit 3 defaults on, bits 0â€“2 and 6 default off. Toggling a bit resets history; bit 0 also reallocates
 cache storage. No ABI size or new descriptor is required. Response state uses
 88 trailing bytes per cache tile (packed atomic byte updates), unused probe
 `normal.w`, and the unused upper half of `StoredPixel.delta`. Clear new/reused tile
@@ -45,7 +45,7 @@ radiance, probes and pixel history continue through that transition.
 
 ### Secondary diffuse lighting
 
-Bits 4–5 select `improvements/multibounce_estimator`. Mode 0 retains the reference
+Bits 4â€“5 select `improvements/multibounce_estimator`. Mode 0 retains the reference
 hit-only average and inverse survival gain. At 30% probability this amplified the
 extra indirect lighting about 3.26 times relative to tracing every continuation
 in two neutral lab views. Modes 1 and 2 keep the existing ray budget and store
@@ -68,6 +68,59 @@ unboosted outgoing radiance times BRDF divided by the directional PDF.
   and `GODOT_AMD_GI_VALIDATE_HITS=1` for all-hit membership. These read back GPU
   data. Disable both for timing. Check means at 15%, 30%, 60%, 100% separately
   from noise and the residual against a multi-bounce reference.
+
+### Local diffuse response
+
+Bit 6 enables `improvements/coherent_denoising` for pass 41. The upper
+half of `StoredPixel.delta` holds probe confidence up to reprojection.
+After that confidence is consumed, store a signed trend there for the next
+frame. Use the same accepted previous-surface taps, weights and history
+reset as radiance. A missing observation clears evidence. A valid black
+sample can still vote for darkening. The flag participates in history reset
+so previous probe confidence cannot be interpreted as a trend on activation.
+
+Use a bounded relative luminance residual with an absolute floor. Accumulate
+one eighth per frame. Above 0.65 agreement smoothly limit retained samples
+to eight at 0.9. Scale the sum and count together before adding fresh light.
+Never lengthen a shorter history. No changes to tracing, cache updates,
+specular history or direct lighting. Check repeated flashes, beam motion and
+static grain separately. Timing the final image alone cannot isolate cache lag.
+
+Bit 7 enables `improvements/sustained_response` inside the existing bit 0
+response path. Preserve the shared world cache and per-view probe state layout.
+A direct observation can advance a same-direction streak above a 14% relative
+difference. A probe needs 16 or more matched angular bins and a 25% difference
+for the faster rule. Compare against the brighter value with a 0.002 absolute
+floor. Two votes can confirm a change. A current increase above 2.5 times the
+old value, a sparsely matched probe or a secondary cache observation uses the
+original 35% threshold and three-vote rule. A streak counts observations,
+which may be separated by frames. This cannot identify a muzzle flash.
+Keep direct-only flash authoring separate.
+
+Preserve the original confidence decay, count limits, mip selection and probe
+scheduling. A trial that diverted updates from quiet regions to nearby
+spotlight cones slowed the MP5's response when the beam returned. Surfaces
+receiving bounce can be outside the beam. Check both the lit patch and
+indirect receivers before considering another scheduling change.
+
+The remaining response flags use the same uniform and reset handling in
+normal and regional rendering. Keep these three controls independent.
+
+- Bit 8 (`faster_diffuse_filter`) needs bit 6. Following the existing history
+  clamp, blend the retained RGB sum toward current light times retained count
+  with at most 18% gain. Require agreement with the signed trend, fade out
+  near convergence and suppress large upward impulses using the previous
+  color delta. Keep the sample count and spatial blur mask intact.
+- Bit 9 (`probe_freshness`) needs bit 0. During both spatial passes use the
+  center probe's change confidence to reduce older neighbors' RGB weights
+  by up to 65%. Use the last trace frame to identify age. Normalize RGB
+  separately so distance, geometry rejection and hit tests remain unchanged.
+- Bit 10 (`preserve_cache_detail`) needs bit 0. For existing first-bounce
+  cells with at least two fresh hits, save the spatial count capped at the
+  configured history limit. Apply normal temporal response, then rescale
+  the filtered sum and count together to restore that support. This affects
+  mip selection, parent weights and the stored count on subsequent updates.
+  Preserve single-hit, absent and secondary behavior.
 
 ### Direct-only lights
 
@@ -159,6 +212,8 @@ truncation preserve dense GPU IDs. Source emitter batches/ranges can also remain
 in place because they contain geometry/IDs, not evaluated emission. Their batch
 and triangle prefixes and emissive-sampling state must match; earlier emitter
 membership changes or sampling toggles reconstruct affected offsets.
+Record disjoint emitter updates together. See the [buffer lifetime and validation
+requirements](rt-materials.md) before changing the dispatch layout.
 Failed preparation invalidates group reuse before partial writes can be published.
 Live material uniforms, textures, `TIME`, offscreen texture usage and pruning
 touches remain active. See [material reuse contracts](rt-materials.md#implemented-cpu-reuse). Measure high-churn cases separately.
@@ -195,6 +250,10 @@ emitter coordinates feed AMD's existing filtering formula; unsupported nonlinear
 mapping retains a diagnosed fallback, not a promise of arbitrary shader support.
 
 ## Per-view data and pass flow
+
+Probe filtering shares the six spatial neighbors and the 64 local hemisphere directions within each 8x8 workgroup. All lanes must reach the barrier. Preserve per-direction rejection and accumulation order, including hit-distance averaging.
+
+Keep the 64-byte trace record at binding 38 separate from the 16-byte full-size history at 39/40. Both spatial denoisers pack half4 color/count and half4 deviation/distance. The temporal pass reads both, stores new half4 color/count and repurposes the auxiliary words for diagnostic roughness. Only color/count crosses frames. Update both the C++ allocation and the glossy history readback together with the shader layout.
 
 `ViewData` owns screen/probe, reconstruction, feedback, and reflection histories
 and holds a strong reference to `WorldData`, which owns world-cache, light and
@@ -243,7 +302,7 @@ Near-field pass 39 uses signed UV radii in `frame.near_field.xy`, the live
 `near_field/sampling_mode` in Z and exposure enable in W. Mode 0 uses the
 original larger projection scale on both axes. Mode 1 uses 0.1 times each
 projection diagonal independently (20 cm radius, NDC to UV). Mode 2 also
-squares the two jittered fractions per side, covering 0–5 and 5–20 cm,
+squares the two jittered fractions per side, covering 0â€“5 and 5â€“20 cm,
 and reconstructs distinct valid depth texel centers. Preserve the reference
 falloff, horizon integral and previous lighting weights. For HybridPiP use the
 parent projection, divide by crop extent once and check bounds in parent UV.
@@ -253,7 +312,7 @@ does not invalidate the world cache or discard history.
 
 The default mode 3 keeps mode 2's sampling and local light sum. A single slice can tilt
 the direction and clip visibility even on an open plane. Evaluate the same
-slice without blockers analytically at horizons n ± π/2. For projected length
+slice without blockers analytically at horizons n Â± Ï€/2. For projected length
 L and signed angle n the reference weight is L(cos n + n sin n). The open
 moment in slice space is L times (4/3 sin n along the slice, 2/3 cos n toward
 the eye). Apply the same world rotation as the measured moment. Add measured
@@ -350,7 +409,7 @@ The regional gate adds minima of 41 storage buffers and 32 textures per stage an
 
 ## Verification
 
-- SCons runs `misc/scripts/check_forward_plus.py` for material sampler bindings, native light packing, flags, GI outputs, feedback varyings and set 1 binding 42. Preserve 37 for native contacts, 38 for streaming, and 39–40 for RT shadows.
+- SCons runs `misc/scripts/check_forward_plus.py` for material sampler bindings, native light packing, flags, GI outputs, feedback varyings and set 1 binding 42. Preserve 37 for native contacts, 38 for streaming, and 39â€“40 for RT shadows.
 - Run `python docs/validation/amd-gi/check_shaders.py` with glslang on PATH. It compiles shader variants with a placeholder material switch. Check generated material programs separately with real project content. Run the CPU preparation test in `tests/servers/rendering/test_amd_gi_pipeline_preparation.cpp`.
 - The GI prepass uses eight color slots. Slot 0 carries normal/roughness. Slot 1 remains unused until restricted contact casters are integrated. Keep velocity at 2, previous position at 3, geometric normal at 4, primary material at 5, shading normal at 6 and roughness at 7. An opaque color pass separately writes unfogged feedback at 3. Clear the feedback flag for transparent draws.
 - Check both feature switches together, then disable each independently. Test first draw, empty views, environment conflicts, sky revisions, supplemental preview cameras and resource reclamation. Verify fallback during compilation and injected failures. Never sample old SSR when the current view omitted native SSR.
@@ -379,7 +438,7 @@ Reference evidence at pinned Capsaicin 914b9159:
   multiplies that allowance before its minimum-one clamp. It does not alter the
   brightness-change detector, spatial rejection, or reflection denoiser.
 
-The limits 12–16 and 0.75–1 are conservative engineering bounds (at most a quarter
+The limits 12â€“16 and 0.75â€“1 are conservative engineering bounds (at most a quarter
 reduction), NOT an AMD-documented optimal range. Lower cache count also permits
 fine mip use earlier; lower denoiser allowance can increase spatial filtering while
 history is short. Lower angular footprint can cross a quantization boundary and
@@ -396,7 +455,7 @@ Shader defaults keep the original equations; no probe/ray budget is increased.
 
 ## Tuning visualization capture
 
-Modes 32–37 are documented in the portable debug guide. Mode 34 writes the existing
+Modes 32â€“37 are documented in the portable debug guide. Mode 34 writes the existing
 binding-64 debug output in INTERPOLATE, before pixels is overwritten by temporal
 and spatial filtering. The final DEBUG_VIEW pass leaves that capture intact.
 Other modes read completed buffers in DEBUG_VIEW. Existing inter-pass barriers

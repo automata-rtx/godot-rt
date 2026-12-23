@@ -2,16 +2,19 @@
 // retains AMD's equations. State is one byte: direction/streak in the low
 // nibble, a gradually decaying confirmed-change confidence in the high nibble.
 // An absent observation is not evidence of darkening.
-uint gi_response_update(uint state, float old_luma, float new_luma) {
+// A smaller persistent change can use two votes. Keep the ordinary three-vote
+// path for sudden bright impulses (over 2.5x), including short light bursts.
+uint gi_response_update(uint state, float old_luma, float new_luma, float sensitivity) {
 	uint confidence = state >> 4u;
 	confidence -= min(confidence, 1u);
 	float delta = new_luma - old_luma;
-	float threshold = max(0.35 * max(old_luma, new_luma), 0.002);
+	bool sustained = sensitivity > 0.0 && new_luma <= 2.5 * old_luma;
+	float threshold = max((sustained ? sensitivity : 0.35) * max(old_luma, new_luma), 0.002);
 	uint streak = 0u;
 	if (abs(delta) > threshold) {
 		uint direction = delta < 0.0 ? 8u : 0u;
 		streak = (state & 8u) == direction ? min((state & 3u) + 1u, 3u) : 1u;
-		if (streak == 3u) {
+		if (streak >= (sustained ? 2u : 3u)) {
 			confidence = 15u;
 		}
 		streak |= direction;

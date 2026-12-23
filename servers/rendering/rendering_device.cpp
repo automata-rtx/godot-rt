@@ -9188,7 +9188,7 @@ void RenderingDevice::_update_pipeline_cache_locked(bool p_closing) {
 		bool still_saving = pipeline_cache_save_task != WorkerThreadPool::INVALID_TASK_ID && !WorkerThreadPool::get_singleton()->is_task_completed(pipeline_cache_save_task);
 		if (still_saving) {
 			if (p_closing) {
-				// The save task takes this mutex to serialize the driver cache.
+				// The save task takes this mutex on failure to schedule a retry.
 				_thread_safe_.unlock();
 				WorkerThreadPool::get_singleton()->wait_for_task_completion(pipeline_cache_save_task);
 				_thread_safe_.lock();
@@ -9237,9 +9237,11 @@ void RenderingDevice::_update_pipeline_cache_locked(bool p_closing) {
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
-	self->_thread_safe_.lock();
+	// _update_pipeline_cache_locked allows only one save at a time, skips size
+	// queries while it runs, and joins it before freeing the cache. Pipeline
+	// creation can already run concurrently with serialization. Holding the
+	// device mutex here stalls unrelated draws during the entire copy and hash.
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
 		self->_thread_safe_.lock();

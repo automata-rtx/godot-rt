@@ -96,7 +96,7 @@ The GI TLAS compares the exact ordered instance fields and per-surface geometry 
 
 The GI allocation includes `ALLOW_UPDATE`. RenderingDevice additionally checks a submitted prior build, matching nonzero instance count and all-active lists; otherwise the request falls back to a full build. Scratch storage covers both build and update requirements. Vulkan uses the same AS for source/destination in update mode, with graph-visible AS read/write dependencies. Other driver interface signatures match, without claiming their RT support has expanded.
 
-`acceleration_structure_is_valid()` establishes resource ownership, **not** current TLAS contents. Preserve successful-build snapshots, native dependency tracking and lifetime-bound Vulkan buffer-address caching. Shadow TLAS still uses full builds/hash reuse, and changing poses still rebuild BLAS; the GI TLAS refit does not optimize either path.
+`acceleration_structure_is_valid()` establishes resource ownership, **not** current TLAS contents. Preserve successful-build snapshots, native dependency tracking and lifetime-bound Vulkan buffer-address caching. The shadow branch makes its own refit decision. Pose changes still require fresh BLAS work.
 
 Both GI and shadows also use [shared CPU submission reuse](shared-raytracing.md)
 inside RenderingDevice. Retained native instance bytes and BLAS dependencies
@@ -104,6 +104,8 @@ reduce CPU preparation; they do not change GI refit eligibility or allow partial
 GPU inputs, skipped graph reads, or reuse after a dependent BLAS rebuild/free.
 
 Analytic light count and emissive light-table location must be independent. `RaytracingGIScene::_ensure_buffers` anchors the emitter span at retained analytic **capacity**, not current active analytic count. Toggling a muzzle light within capacity therefore does not move the emitter table and spuriously force full emitter regeneration. Capacity growth copies the retained emitter span to its new offset before publishing replacement storage; copy/allocation failure must not publish a partly relocated table. This addresses a structural firing-time cost without changing AMD's sampling order.
+
+Prepare all changed emitter bindings and padded index copies before starting the compute list. Each dispatch reads geometry and writes its own disjoint triangle interval. Keep the padded buffers alive through list completion. A single list avoids an unnecessary whole-buffer dependency per surface. Revisit this if a shader starts reading other emitter records or writing shared counters. With source materials, `GODOT_AMD_GI_VALIDATE_EMITTER_UPDATES=1` compares the active GPU bytes against a complete rebuild using separate lists. Exercise changing membership, complete removal, reappearance and odd 16-bit index counts. Disable readback for timing.
 
 ## Failure and resource lifecycle
 

@@ -30,17 +30,46 @@ vec4 gi_denoiser_remove_nans(vec4 color) {
 	return color;
 }
 
-vec4 gi_denoiser_accumulate(vec4 color, vec4 lighting, vec2 uv, bool sky, bool previous_uv_valid, float response, inout float color_delta, out float blur_mask) {
+vec4 gi_denoiser_accumulate(vec4 color, vec4 lighting, vec2 uv, bool sky, bool previous_uv_valid, float response, inout float trend, inout float color_delta, out float blur_mask) {
 	if ((frame.options.z & 1u) != 0u && !sky && color.w > 0.0 && lighting.w > 1.0) {
 		// Consume the upstream confidence before adding this frame. Merely
 		// clamping the count after accumulation would retain the same old mean.
 		float limit = gi_response_history_limit(response);
 		lighting *= min(1.0, limit / lighting.w);
 	}
+	// Eliminate stale evidence across missing observations and fallback
+	// probes. The probe confidence above remains an independent upper bound.
+	if ((frame.options.z & 64u) != 0u && (sky || !previous_uv_valid || color.w <= 0.0 || lighting.w < 1.0)) {
+		trend = 0.0;
+	}
 	float alpha_blend = 1.0;
 	if (!sky && previous_uv_valid && color.w > 0.0) {
 		float luma_a = dot(color.rgb, vec3(0.2126, 0.7152, 0.0722));
 		float luma_b = dot(lighting.rgb / max(lighting.w, 1.0), vec3(0.2126, 0.7152, 0.0722));
+		if ((frame.options.z & 64u) != 0u && lighting.w >= 1.0) {
+			// Saturate at a 7.5% change, with the same dark floor as the
+			// cache. At 1/8 gain it takes eight full votes from rest to
+			// cross 0.65, so one bright outlier cannot trigger the cap.
+			float scale = max(0.075 * max(luma_a, luma_b), 0.002);
+			float vote = clamp((luma_a - luma_b) / scale, -1.0, 1.0);
+			trend = mix(trend, vote, 1.0 / 8.0);
+			float confidence = smoothstep(0.65, 0.9, abs(trend));
+			// Cap the sum and count together before accumulation. Retain
+			// enough history to avoid increasing the spatial filter radius.
+			float limit = 1.0 / mix(1.0 / 65.0, 1.0 / 9.0, confidence) - 1.0;
+			lighting *= min(1.0, limit / lighting.w);
+			if ((frame.options.z & 256u) != 0u) {
+				// Move the retained mean toward a sustained change without changing
+				// its count. A smaller count would also widen the spatial blur.
+				float reference = max(max(luma_a, luma_b), 0.002);
+				float residual = (luma_a - luma_b) / reference;
+				float agreement = smoothstep(0.5, 0.86, trend * sign(residual));
+				float signal = smoothstep(0.01, 0.05, abs(residual)) * smoothstep(0.001, 0.004, abs(luma_a - luma_b));
+				float impulse = max(residual, color_delta / reference);
+				float gain = 0.18 * agreement * signal * (1.0 - smoothstep(0.32, 0.65, impulse));
+				lighting.rgb = mix(lighting.rgb, color.rgb * lighting.w, gain);
+			}
+		}
 		color_delta = mix(color_delta, luma_a - luma_b, 1.0 / 8.0);
 		alpha_blend = clamp(1.0 - abs(color_delta) / max(luma_b, 1e-4), 0.0, 1.0);
 	}

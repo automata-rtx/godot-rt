@@ -49,12 +49,19 @@ layout(set = 0, binding = 38, std430) restrict buffer ReflectionSamples {
 	StoredReflection data[];
 }
 reflection_samples;
+// The trace samples keep full surface data. The full-size resolve only
+// passes half color/count, deviation and hit distance to reprojection.
+// After reprojection only color/count survives into the next frame.
+struct ReflectionHistory {
+	uvec2 color_count;
+	uvec2 auxiliary;
+};
 layout(set = 0, binding = 39, std430) restrict readonly buffer PreviousReflections {
-	StoredReflection data[];
+	ReflectionHistory data[];
 }
 previous_reflections;
 layout(set = 0, binding = 40, std430) restrict buffer Reflections {
-	StoredReflection data[];
+	ReflectionHistory data[];
 }
 reflections;
 layout(rgba16f, set = 0, binding = 41) uniform restrict image2D reflection_filter_a;
@@ -467,6 +474,13 @@ vec4 reflection_filter_source(ivec2 pixel, uint iteration, bool moments) {
 	return source_a ? imageLoad(reflection_filter_a, pixel) : imageLoad(reflection_filter_b, pixel);
 }
 
+void store_resolved_reflection(uint id, vec4 sum, vec3 squares) {
+	vec3 deviation = sqrt(abs(squares - sum.rgb * sum.rgb));
+	vec3 variance = deviation / max(vec3(1.0) - deviation, vec3(1e-3));
+	vec3 color = sum.rgb / max(vec3(1.0) - sum.rgb, vec3(1e-3));
+	reflections.data[id] = ReflectionHistory(gi_cache_pack(vec4(color, 1)), gi_cache_pack(vec4(variance, sum.w)));
+}
+
 // gi1.comp:ResolveReflections_SplitRatioEstimatorX/Y. The horizontal target is
 // full width and half height when tracing at half resolution. In particular,
 // SplitToFullRes has no checker phase; the samples themselves do have the phase.
@@ -548,14 +562,7 @@ void resolve_reflection_split(ivec2 pixel, uint id) {
 		squares /= weight;
 	}
 	if (vertical) {
-		ReflectionSample result;
-		result.position_roughness = vec4(p, roughness);
-		result.normal_distance = vec4(n, unpackHalf2x16(packHalf2x16(vec2(sum.w, 0))).x);
-		result.direction_pdf = vec4(0);
-		vec3 deviation = sqrt(abs(squares - sum.rgb * sum.rgb));
-		result.virtual_variance = gi_cache_unpack(gi_cache_pack(vec4(deviation / max(vec3(1.0) - deviation, vec3(1e-3)), 0)));
-		result.color_count = gi_cache_unpack(gi_cache_pack(vec4(sum.rgb / max(vec3(1.0) - sum.rgb, vec3(1e-3)), 1)));
-		reflections.data[id] = pack_reflection(result);
+		store_resolved_reflection(id, sum, squares);
 	} else {
 		imageStore(reflection_filter_a, pixel, sum);
 		imageStore(reflection_moments_a, pixel, vec4(sqrt(squares), 1));
@@ -657,14 +664,7 @@ void resolve_reflection(ivec2 pixel, uint id) {
 		squares /= weight;
 	}
 	if (last) {
-		ReflectionSample result;
-		result.position_roughness = vec4(p, roughness);
-		result.normal_distance = vec4(n, unpackHalf2x16(packHalf2x16(vec2(sum.w, 0))).x);
-		result.direction_pdf = vec4(0);
-		vec3 deviation = sqrt(abs(squares - sum.rgb * sum.rgb));
-		result.virtual_variance = gi_cache_unpack(gi_cache_pack(vec4(deviation / max(vec3(1.0) - deviation, vec3(1e-3)), 0)));
-		result.color_count = gi_cache_unpack(gi_cache_pack(vec4(sum.rgb / max(vec3(1.0) - sum.rgb, vec3(1e-3)), 1)));
-		reflections.data[id] = pack_reflection(result);
+		store_resolved_reflection(id, sum, squares);
 	} else if ((iteration & 1u) == 0u) {
 		imageStore(reflection_filter_a, pixel, sum);
 		imageStore(reflection_moments_a, pixel, vec4(sqrt(squares), 1));
@@ -716,33 +716,28 @@ vec4 reflection_history_at(vec2 uv, vec3 normal, float depth) {
 void temporal_reflection(ivec2 pixel, uint id) {
 	vec3 p, n;
 	if (!surface(pixel, p, n) || surface_roughness(pixel) > frame.reflections.y) {
-		ReflectionSample empty;
-		empty.position_roughness = vec4(0, 0, 0, -1);
-		empty.normal_distance = vec4(0);
-		empty.direction_pdf = vec4(0);
-		empty.color_count = vec4(0);
-		empty.virtual_variance = vec4(0);
-		reflections.data[id] = pack_reflection(empty);
+		reflections.data[id] = ReflectionHistory(uvec2(0), uvec2(floatBitsToUint(-1.0), 0u));
 		return;
 	}
 	n = texelFetch(primary_shading_normal, pixel, 0).xyz * 2.0 - 1.0;
-	ReflectionSample current = unpack_reflection(reflections.data[id]);
-	vec3 color = current.color_count.rgb;
+	vec4 color_count = gi_cache_unpack(reflections.data[id].color_count);
+	vec4 variance_distance = gi_cache_unpack(reflections.data[id].auxiliary);
+	vec3 color = color_count.rgb;
 	vec3 ray = p - params.camera_position.xyz;
-	vec3 virtual_position = p + normalize(ray) * current.normal_distance.w;
+	vec3 virtual_position = p + normalize(ray) * variance_distance.w;
 	vec4 virtual_clip = frame.previous_view_projection * vec4(virtual_position, 1);
 	vec4 surface_clip = frame.previous_view_projection * vec4(previous_surface(pixel, p), 1);
 	vec4 old_hit = virtual_clip.w > 0.0 ? reflection_history_at(virtual_clip.xy / virtual_clip.w * 0.5 + 0.5, n, gi_view_depth(p)) : vec4(0);
 	vec4 old_surface = surface_clip.w > 0.0 ? reflection_history_at(surface_clip.xy / surface_clip.w * 0.5 + 0.5, n, gi_view_depth(p)) : vec4(0);
 #if defined(AMD_GI_REFLECTION_RECORDING) && AMD_GI_PASS == PASS_REFLECTION_TEMPORAL
-	reflection_diagnostic_write(pixel, 31u, current.color_count);
-	reflection_diagnostic_write(pixel, 32u, vec4(current.virtual_variance.rgb, current.normal_distance.w));
+	reflection_diagnostic_write(pixel, 31u, color_count);
+	reflection_diagnostic_write(pixel, 32u, vec4(variance_distance.rgb, variance_distance.w));
 	reflection_diagnostic_write(pixel, 33u, old_hit);
 	reflection_diagnostic_write(pixel, 34u, old_surface);
 	reflection_diagnostic_write(pixel, 38u, vec4(surface_clip.xy / surface_clip.w * 0.5 + 0.5, virtual_clip.xy / virtual_clip.w * 0.5 + 0.5));
 #endif
 	vec3 hit_color = old_hit.rgb / max(old_hit.w, 1.0), surface_color = old_surface.rgb / max(old_surface.w, 1.0);
-	vec3 lo = color - current.virtual_variance.rgb, hi = color + current.virtual_variance.rgb;
+	vec3 lo = color - variance_distance.rgb, hi = color + variance_distance.rgb;
 	float exposure = params.exposure * frame.glossy.w;
 	if (frame.near_field.w != 0.0) {
 		exposure /= texelFetch(temporal_auto_exposure, ivec2(0), 0).r;
@@ -764,10 +759,11 @@ void temporal_reflection(ivec2 pixel, uint id) {
 	if (lighting.w > max_count) {
 		lighting *= max_count / lighting.w;
 	}
-	current.color_count = gi_cache_unpack(gi_cache_pack(vec4(gi_denoiser_remove_nans(vec4(lighting.rgb, 0)).rgb, lighting.w)));
-	reflections.data[id] = pack_reflection(current);
+	uvec2 packed_lighting = gi_cache_pack(vec4(gi_denoiser_remove_nans(vec4(lighting.rgb, 0)).rgb, lighting.w));
+	// Reuse the transient words for the optional glossy history readback.
+	reflections.data[id] = ReflectionHistory(packed_lighting, uvec2(floatBitsToUint(surface_roughness(pixel)), 0u));
 #if defined(AMD_GI_REFLECTION_RECORDING) && AMD_GI_PASS == PASS_REFLECTION_TEMPORAL
-	reflection_diagnostic_write(pixel, 36u, current.color_count);
+	reflection_diagnostic_write(pixel, 36u, gi_cache_unpack(packed_lighting));
 #endif
 }
 void output_reflection_pixel(ivec2 pixel, uint id) {
