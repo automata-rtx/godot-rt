@@ -1922,6 +1922,11 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/amd_gi/tuning/distant_cell_scale", PROPERTY_HINT_RANGE, "0.75,1,0.05"), 1.0);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/improvements/multibounce_estimator", PROPERTY_HINT_ENUM, "Original,Traced Samples,Traced Samples Weighted History"), 2);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/responsive_history", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/coherent_denoising", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/sustained_response", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/faster_diffuse_filter", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/probe_freshness", false);
+	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/preserve_cache_detail", false);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/demand_scheduling", false);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/cache_transitions", false);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/improvements/retain_history_on_emitter_transitions", true);

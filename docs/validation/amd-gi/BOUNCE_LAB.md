@@ -1,21 +1,18 @@
 # AMD GI lighting lab and game follow-up
 
-## Deferred game integration after engine validation
+## fps-proto integration and regression checks
 
-The project has not adopted these flash changes. Keep the lab separate from the live game.
+The local project enables the three response controls and the three
+independent improvements described in the [feature guide](../../../GodotForkDocs/features/amd-gi-improvements.md).
+Keep the following controls when testing future ports.
 
-1. Set the OmniLight3D in `features/weapons/muzzle_flash.tscn` to
-   `light_indirect_energy = 0.0` and set the transparent flare mesh to
-   `GI_MODE_DISABLED`. Preserve direct energy, visibility-based lifetime,
-   zero light size and shadow casting. The current Glock, MP5 and AK wrappers
-   have muzzle markers without this optional flash. Check actual instancing
-   when integrating weapon effects.
-2. In `levels/convo_encounter/stranger.gd` and `stranger.tscn`, replace the
-   firing-time opaque material swap (`FiringYellow`) with a separate purely
-   visual effect. Keep the underlying gun's material and GI participation stable.
-   An additive transparent overlay with GI disabled is a candidate. Keep any
-   flash light direct-only. Merely disabling geometry transport cannot prevent
-   opaque emission from reaching previous-frame feedback.
+1. The optional shared `features/weapons/muzzle_flash.tscn` uses zero indirect
+   energy and disables GI on the flare. Keep direct energy, zero light size,
+   visible lifetime and direct shadows. A muzzle marker alone does not
+   instantiate this scene. Check the actual weapon wrapper before testing.
+2. The Convo Encounter stranger animates a GI-disabled transparent additive
+   child of the gun. Verify the opaque material stays fixed during fire,
+   the overlay casts no shadows and the yellow cue clears on exit.
 3. Compare stationary, moving and repeated fire with a flashlight on, then in a
    dark room. Verify visible direct illumination, shadow behavior, ordinary
    light contributions, stable GI light counts and no persistent indirect trail.
@@ -35,7 +32,7 @@ The sandbox timings used the combined 4.8 renderer. The standalone AMD GI
 branch uses native shadows and does not include Streamline or DLAA.
 
 Use the local `fps-proto/.artifacts/bounce-lab` rig if available. The rig and
-images are external to the engine repository. Match the 1280 × 800 neutral
+images are external to the engine repository. Match the 1280 Ã— 800 neutral
 Cycles setup, 35% matte guns, direct calibration, black environment and
 the common eroded shadow mask. Enable dynamic GI on both subjects. Use
 near-field 2, quarter-rate probes, multibounce on, reflections off, diffuse
@@ -55,7 +52,7 @@ With side and floor only, the corrected slide at 30% measured 0.10318 against
 0.11073 in Cycles. These numbers describe this lab, not an exposure target.
 
 For flash tests use matched fresh histories, 64 frames, pulses on frames
-8–10, 21–23 and 34–36. Read the raw AMD GI diffuse texture separately from
+8â€“10, 21â€“23 and 34â€“36. Read the raw AMD GI diffuse texture separately from
 the composited HDR color. Use an otherwise identical no-flash control.
 A sole direct-only light produced visible HDR and zero sampled indirect red.
 With the sun, the final 27-frame mean indirect red changed by under 0.01%
@@ -79,7 +76,7 @@ Eight bounces remain useful for judging the final appearance.
 | Bench | 0.01840 | 0.02302 | 0.02658 | 0.00929 | 0.00568 |
 
 Mode 3 improves all five whole masks, but overshoots the two-bounce
-gun means by 4–5%. The MP5 sight at one bounce measured 0.08097.
+gun means by 4â€“5%. The MP5 sight at one bounce measured 0.08097.
 Inspect recesses independently. In the darkest MP5 sight pixels (eight-bounce
 Cycles below 0.04), mean absolute error against eight bounces rose from
 0.00593 to 0.00912. Avoid inferring an exposure scale from an overall mean.
@@ -90,10 +87,10 @@ back with a cosine over 96 intervals. Mean per-point temporal standard
 deviation divided by that point's mean fell from 1.84% to 0.24%. Orbit an
 open matte plane from 12 to 72 degrees and back as a control (7.88% to
 0.27% in the center). A spotlight aimed at the return card from frames
-16–127 still took 44 frames to reach half of the measured change in mode 3,
+16â€“127 still took 44 frames to reach half of the measured change in mode 3,
 versus 45 in mode 2. Measure raw diffuse separately from visible flash color.
 
-At 1920 × 1080 in a frozen Systems Sandbox preview with the textured MP5,
+At 1920 Ã— 1080 in a frozen Systems Sandbox preview with the textured MP5,
 RT shadows, no grass and no frame generation, pooled viewport GPU medians
 were 3.60 ms for both modes 2 and 3, and 1.92 ms for both with DLSS at 50%.
 RTX 5090, four interleaved blocks of 64 frames per mode per scale after

@@ -1639,7 +1639,14 @@ bool RaytracingGIScene::update_emitters(const LocalVector<EmitterBatch> &p_batch
 	} push = {};
 	static_assert(sizeof(Push) == 96);
 	push.prefix[0] = prefix_count;
-	RID last_set;
+	// Prepare copies before recording. The packed 16-bit tail sometimes needs
+	// a padded index buffer, which must outlive every dispatch that reads it.
+	struct EmitterDispatch {
+		RID uniform_set;
+		RID padded_indices;
+	};
+	LocalVector<EmitterDispatch> dispatches;
+	dispatches.reserve(dirty_batches.size());
 	for (uint32_t batch_index : dirty_batches) {
 		const EmitterBatch &batch = p_batches[batch_index];
 		LocalVector<RD::Uniform> uniforms;
@@ -1655,21 +1662,35 @@ bool RaytracingGIScene::update_emitters(const LocalVector<EmitterBatch> &p_batch
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, light_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>{ sampler, atlas[3].is_valid() ? atlas[3] : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE) }));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>{ sampler, atlas[0].is_valid() ? atlas[0] : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE) }));
-		last_set = UniformSetCacheRD::get_singleton()->get_cache_vec(emitter_shader.version_get_shader(emitter_version, variant), 0, uniforms);
+		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(emitter_shader.version_get_shader(emitter_version, variant), 0, uniforms);
+		dispatches.push_back(EmitterDispatch{ uniform_set, padded });
+	}
+
+	// Each dispatch reads its own geometry and writes a disjoint triangle
+	// range. One list avoids a whole light-buffer dependency between dispatches.
+	// Keep the byte-for-byte validation oracle on the original serial path.
+	RD::ComputeListID list = 0;
+	for (uint32_t i = 0; i < dispatches.size(); i++) {
+		if (i == 0 || p_reference) {
+			list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, emitter_pipeline);
+		}
+		const EmitterBatch &batch = p_batches[dirty_batches[i]];
 		MaterialStorage::store_transform(batch.transform, push.transform);
 		push.geometry[0] = batch.first_tile;
 		push.geometry[1] = batch.triangles;
 		push.geometry[2] = batch.index_stride;
 		push.geometry[3] = batch.first_emitter;
-		RD::ComputeListID list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, emitter_pipeline);
-		rd->compute_list_bind_uniform_set(list, last_set, 0);
+		rd->compute_list_bind_uniform_set(list, dispatches[i].uniform_set, 0);
 		rd->compute_list_set_push_constant(list, &push, sizeof(push));
 		rd->compute_list_dispatch_threads(list, batch.triangles, 1, 1);
-		rd->compute_list_end();
-		if (padded.is_valid()) {
-			rd->free_rid(padded);
-			last_set = RID();
+		if (i + 1 == dispatches.size() || p_reference) {
+			rd->compute_list_end();
+		}
+	}
+	for (const EmitterDispatch &dispatch : dispatches) {
+		if (dispatch.padded_indices.is_valid()) {
+			rd->free_rid(dispatch.padded_indices);
 		}
 	}
 	previous_emitters = p_batches;
