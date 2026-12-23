@@ -1219,48 +1219,78 @@ void patch_probe(uint index) {
 // The scan is stable in tile order, as CompactScreenProbes' prefix scan is.
 void compact_probes(uint lane);
 #ifdef AMD_GI_WORLD_WRITES
+// A stable inclusive scan within a 64-thread block. Every lane participates,
+// including the zero-filled tail of a partial block.
+uint probe_prefix(uint lane, uint value) {
+	prefix_scan[lane] = value;
+	barrier();
+	for (uint stride = 1u; stride < 64u; stride <<= 1u) {
+		uint prior = lane >= stride ? prefix_scan[lane - stride] : 0u;
+		barrier();
+		prefix_scan[lane] += prior;
+		barrier();
+	}
+	return prefix_scan[lane];
+}
+
+// PATCH has consumed both queues. Reuse the hole slots for block ends and
+// the reusable-slot queue for compacted seeds, without touching cached heads.
 void compact_probes(uint lane) {
 	uint capacity = frame.tracing.x * frame.tracing.y;
-	for (uint base = 0u; base < capacity; base += 64u) {
-		uint slot = base + lane;
-		uint live = slot < capacity && (spawn.data[slot].x != INVALID || spawn.data[slot].w != INVALID) ? 1u : 0u;
-		prefix_scan[lane] = live;
-		barrier();
-		for (uint stride = 1u; stride < 64u; stride <<= 1u) {
-			uint value = lane >= stride ? prefix_scan[lane - stride] : 0u;
-			barrier();
-			prefix_scan[lane] += value;
-			barrier();
-		}
-		if (live != 0u) {
-			uvec4 source = spawn.data[slot];
+	if (params.samples == 0u) {
+		uint block = gl_WorkGroupID.x;
+		uint slot = block * 64u + lane;
+		uvec4 source = slot < capacity ? spawn.data[slot] : uvec4(INVALID);
+		bool live = source.x != INVALID || source.w != INVALID;
+		uint rank = probe_prefix(lane, live ? 1u : 0u);
+		if (live) {
 			uint seed = source.w != INVALID ? source.w : source.y | (source.z << 16u);
-			queues.data[eviction_queue_offset() + work.counts.x + prefix_scan[lane] - 1u] = seed;
+			queues.data[CACHED_PROBES + block * 64u + rank - 1u] = seed;
 		}
-		memoryBarrierBuffer();
-		barrier();
-		if (lane == 0u) {
-			work.counts.x += prefix_scan[63];
+		if (lane == 63u) {
+			queues.data[block] = rank;
 		}
-		memoryBarrierBuffer();
+		return;
+	}
+
+	// Only the block totals need a global scan. Preserve the reference tile
+	// order, which determines the random sequence for every subsequent ray.
+	uint blocks = (capacity + 63u) / 64u;
+	uint count = 0u;
+	for (uint base = 0u; base < blocks; base += 64u) {
+		uint block = base + lane;
+		uint end = probe_prefix(lane, block < blocks ? queues.data[block] : 0u);
+		if (block < blocks) {
+			queues.data[block] = count + end;
+		}
+		count += prefix_scan[63];
 		barrier();
 	}
 	if (lane == 0u) {
-		work.probe_dispatch = uvec4(min(work.counts.x, 65535u), max((work.counts.x + 65534u) / 65535u, 1u), 1u, 0u);
+		work.counts.x = count;
+		work.probe_dispatch = uvec4(min(count, 65535u), max((count + 65534u) / 65535u, 1u), 1u, 0u);
 #ifdef AMD_GI_REGIONAL_BATCH
-		batch_origins.regions[frame.batch_info.y].x = work.counts.x;
+		batch_origins.regions[frame.batch_info.y].x = count;
 #endif
 	}
 }
 #endif
 void gather_probe(uint slot) {
-	if (slot >= work.counts.x) {
-		spawn.data[slot] = uvec4(INVALID);
+	if (slot >= frame.tracing.x * frame.tracing.y) {
 		return;
 	}
-	uint packed = queues.data[eviction_queue_offset() + slot];
-	uvec2 seed = uvec2(packed & 0xffffu, packed >> 16u);
-	spawn.data[slot] = uvec4(probe_index(ivec2(seed / 8u)), seed, INVALID);
+	uint block = slot / 64u;
+	uint base = block == 0u ? 0u : queues.data[block - 1u];
+	uint target = base + slot % 64u;
+	if (target < queues.data[block]) {
+		uint packed = queues.data[CACHED_PROBES + slot];
+		uvec2 seed = uvec2(packed & 0xffffu, packed >> 16u);
+		spawn.data[target] = uvec4(probe_index(ivec2(seed / 8u)), seed, INVALID);
+	}
+	// The non-regional trace dispatch still visits inactive slots.
+	if (slot >= work.counts.x) {
+		spawn.data[slot] = uvec4(INVALID);
+	}
 }
 
 void prepare_probe(uint slot, uint lane) {
@@ -2029,6 +2059,7 @@ struct FilterNeighbor {
 	vec3 normal;
 	float weight;
 	float color_weight;
+	bool fresh;
 };
 shared FilterNeighbor filter_neighbors[6];
 shared vec3 filter_directions[64];
@@ -2057,7 +2088,7 @@ void filter_probe(uint probe, uint lane) {
 					float change = gi_response_confidence(uint(center.normal.w));
 					color_w *= 1.0 - 0.65 * smoothstep(0.25, 0.85, change);
 				}
-				filter_neighbors[i] = FilterNeighbor(neighbor.position.xyz, other, neighbor.normal.xyz, w, color_w);
+				filter_neighbors[i] = FilterNeighbor(neighbor.position.xyz, other, neighbor.normal.xyz, w, color_w, neighbor.state.z == params.padding);
 			}
 		}
 	}
@@ -2069,9 +2100,14 @@ void filter_probe(uint probe, uint lane) {
 			if (neighbor.index == INVALID || dot(direction, neighbor.normal) < 0.0) {
 				continue;
 			}
-			uint cell = angular_index(direction, neighbor.normal.xyz);
-			vec4 sample_value = filter_source(neighbor.index * 64u + cell);
-			vec3 sample_direction = basis(neighbor.normal.xyz) * filter_directions[cell];
+			// Identical frames map this cell center back to the same cell.
+			bool aligned = all(equal(center.normal.xyz, neighbor.normal.xyz));
+			uint cell = aligned ? lane : angular_index(direction, neighbor.normal.xyz);
+			// Only refreshed neighbors have an X result in scratch. Other
+			// probes stay read-only in radiance throughout the Y pass.
+			uint sample_id = neighbor.index * 64u + cell;
+			vec4 sample_value = pass_id == PASS_FILTER_Y && !neighbor.fresh ? gi_cache_unpack(radiance.data[sample_id]) : filter_source(sample_id);
+			vec3 sample_direction = aligned ? direction : basis(neighbor.normal.xyz) * filter_directions[cell];
 			float hit_distance = min(value.w / weight, sample_value.w);
 			vec3 hit = neighbor.position.xyz + sample_direction * hit_distance;
 			if (dot(normalize(hit - center.position.xyz), direction) < 0.9980267284) {
@@ -2504,6 +2540,17 @@ void main() {
 #endif
 	uint lane = gl_LocalInvocationIndex;
 	uint probe = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+#if AMD_GI_PASS == PASS_FILTER_X || AMD_GI_PASS == PASS_FILTER_Y
+	// The compact spawn list owns each updated probe exactly once. Unchanged
+	// probes keep their packed radiance and never touch the filter scratch.
+	if (probe >= work.counts.x) {
+		return;
+	}
+	probe = spawn.data[probe].x;
+	if (probe == INVALID) {
+		return;
+	}
+#endif
 	uint id = probe * 64u + lane;
 #if (defined(AMD_GI_REGIONAL_BATCH) && AMD_GI_PASS == PASS_TRACE) || AMD_GI_PASS == PASS_PREPARE || AMD_GI_PASS == PASS_ALLOCATE || AMD_GI_PASS == PASS_REGISTER || AMD_GI_PASS == PASS_ALLOCATE_SECONDARY || AMD_GI_PASS == PASS_REGISTER_SECONDARY || AMD_GI_PASS == PASS_RESOLVE
 	if (probe >= work.counts.x) {
@@ -2623,9 +2670,7 @@ void main() {
 #elif AMD_GI_PASS == PASS_COMPACT_PROBES
 	compact_probes(lane);
 #elif AMD_GI_PASS == PASS_GATHER_PROBES
-	if (lane == 0u) {
-		gather_probe(probe);
-	}
+	gather_probe(id);
 #elif AMD_GI_PASS == PASS_PREPARE
 	prepare_probe(probe, lane);
 #elif AMD_GI_PASS == PASS_TRACE

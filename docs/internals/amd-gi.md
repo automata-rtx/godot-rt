@@ -283,6 +283,11 @@ The render loop's dependency phases are:
 
 1. Reset/purge caches and optional reservoirs; reproject probes; bin retained
    probes, select updates, patch, compact, and gather update work.
+   Once PATCH finishes, reuse its hole and reusable-slot queues for block
+   counts and seeds. Compact locally in groups of 64, barrier, scan block
+   counts in tile order, then gather and clear the unused tail. Preserve
+   per-view counts across the regional batch join. Reordering live seeds
+   changes ray IDs and the random sequence.
 2. Prepare and trace primary probe rays; allocate/register world-cache hits.
    Optional continuation population allocates/registers secondary hits.
 3. Prepare lights and light masks **before** light-grid dispatch; build GridStream
@@ -292,6 +297,11 @@ The render loop's dependency phases are:
    propagate weighted contributions; compacted hit and parent indices must agree.
 5. Resolve probes, store/order retained probes, generate masks, filter/project SH,
    reconstruct near-field/interpolated GI, then temporal and spatial denoise.
+   Dispatch both probe filters indirectly from each view's live list. X writes
+   scratch only for updated probes. Y reads older neighbors from untouched
+   radiance and fresh ones from scratch. Only exactly equal normals permit
+   direct reuse of the angular cell and direction. Keep SH mask generation
+   on the dense grid.
 6. Classify glossy samples; optionally compact and dispatch tracing indirectly.
    Mark/clean fireflies, reconstruct with split X/Y or a-trous, apply temporal
    processing as selected, and produce glossy output.
