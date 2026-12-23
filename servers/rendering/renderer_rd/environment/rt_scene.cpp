@@ -231,7 +231,7 @@ bool RaytracingScene::_ensure_tlas(uint32_t p_instance_count) {
 	// Keep the last allocation usable for a smaller view if growth fails.
 	// The caller invalidates this view before gathering any instances.
 	const uint32_t capacity = Math::next_power_of_2(MAX(64u, p_instance_count));
-	RID replacement = RD::get_singleton()->tlas_create(capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	RID replacement = RD::get_singleton()->tlas_create(capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT | RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 	if (replacement.is_null()) {
 		ERR_PRINT_ONCE(vformat("Raytraced shadows: cannot allocate a TLAS for %d instances. Using shadow maps.", capacity));
 		return false;
@@ -307,7 +307,8 @@ static uint32_t _rt_instance_hash(RID p_blas, uint32_t p_mask, const Transform3D
 	return hash_fmix32(hash);
 }
 
-void RaytracingScene::_pack_prepared_instances() {
+uint32_t RaytracingScene::_pack_prepared_instances() {
+	uint32_t layout_hash = 0;
 	instance_scratch.clear();
 	for (const PreparedInstance &instance : prepared_instances) {
 		for (const PreparedInstanceSurface &surface : instance.surfaces) {
@@ -319,8 +320,10 @@ void RaytracingScene::_pack_prepared_instances() {
 			record.hit_sbt_range = RaytracingGeometry::ray_query_hit_range();
 			record.blas = surface.blas;
 			instance_scratch.push_back(record);
+			layout_hash += hash_fmix32(hash_murmur3_one_32(record.mask, hash_murmur3_one_64(record.blas.get_id())));
 		}
 	}
+	return layout_hash;
 }
 
 void RaytracingScene::update(RaytracingGeometry &p_geometry, const LocalVector<InstanceData> &p_instances) {
@@ -421,8 +424,9 @@ void RaytracingScene::update(RaytracingGeometry &p_geometry, const LocalVector<I
 	contents_hash += hash_murmur3_one_64(instance_count);
 	const uint64_t prepared_at = profile ? OS::get_singleton()->get_ticks_usec() : 0;
 
+	uint32_t layout_hash = 0;
 	if (validate_reuse && !disable_reuse) {
-		_pack_prepared_instances();
+		layout_hash = _pack_prepared_instances();
 		LocalVector<RD::AccelerationStructureInstance> reference;
 		_reconstruct_instances(p_geometry, p_instances, reference);
 		bool matches = reference.size() == instance_scratch.size();
@@ -468,7 +472,7 @@ void RaytracingScene::update(RaytracingGeometry &p_geometry, const LocalVector<I
 	const bool rebuild = !tlas_built || p_geometry.has_changed() || contents_hash != tlas_contents_hash;
 	const uint64_t packing_started = profile ? OS::get_singleton()->get_ticks_usec() : 0;
 	if (rebuild && !disable_reuse && !validate_reuse) {
-		_pack_prepared_instances();
+		layout_hash = _pack_prepared_instances();
 	}
 	if (profile) {
 		print_line(vformat("RT_CPU shadow_prepare: records=%d prepare_usec=%d surface_usec=%d pack_usec=%d source_requests=%d source_reused=%d hashes_reused=%d rebuild=%d", instance_count, prepared_at - started, surface_usec, OS::get_singleton()->get_ticks_usec() - packing_started, surface_requests, surface_reused, hashes_reused, int(rebuild)));
@@ -492,7 +496,15 @@ void RaytracingScene::update(RaytracingGeometry &p_geometry, const LocalVector<I
 	}
 	tlas_contents_hash = contents_hash;
 
-	Error err = RD::get_singleton()->tlas_build(tlas, instance_scratch);
+	// Spatial culling can permute the same casters each frame. An order-independent
+	// BLAS/mask hash selects the cheaper update, never whether to submit data.
+	// RD checks active state and count. Every slot receives its current transform,
+	// reference and mask even on a hash collision or a permutation.
+	const bool refit = !disable_reuse && tlas_built && !p_geometry.has_changed() && layout_hash == tlas_layout_hash;
+	Error err = RD::get_singleton()->tlas_build(tlas, instance_scratch, refit);
+	if (err == OK) {
+		tlas_layout_hash = layout_hash;
+	}
 	if (err != OK) {
 		ERR_PRINT_ONCE(vformat("Raytraced shadows: tlas_build() failed with error %d; no raytraced shadows will be cast.", (int)err));
 	}
