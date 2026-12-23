@@ -9,6 +9,8 @@ Base the feature on stock Forward+ SSAO. No changes to material shaders, render-
 3. In Forward+ retain upstream's SSAO enable gate, depth prepass, MSAA resolves, debug draw and final texture binding. Call `_try_process_gtao` inside pre-opaque work with resolved depth and normal/roughness. On success skip standard SSAO. Still prepare shared deinterleaved depth when SSIL needs it. Keep contact shadow scheduling independent.
 4. Use SSEffects' live half-size and fade values. Read Environment radius, intensity and power. Preserve the original `ground_truth/` defaults for screen radius (0.1), scale with distance (true), thickness (0.3 of radius), bitmask (true), slices (4), steps per side (8), intensity scale (0.5) and shading rate (1). The multiplier maps Environment intensity 2 to unity. Light and AO-channel influence remain downstream.
 
+5. In the combined renderer, gate bitmask AO through `_use_ssao_for_view` for the GI motion path and HybridPiP warmup. Honor the live `ground_truth/force_with_amd_gi` flag (default false). Set `ssao_this_view` per view before opaque uniforms and debug drawing. A retained AO texture does not prove AO ran this frame. Verify off → on → off with GI, then disable GI and confirm ordinary VBAO resumes.
+
 ## Compute and resource invariants
 
 - Use internal dimensions. Correct the projection for reverse-Z linearization and use the raw perspective projection, including its off-center terms, for both gather and filter reconstruction. Preserve the view-space normal convention and resolved RGBA8 input.

@@ -848,13 +848,16 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		scene_state.ubo.ssao_light_affect = environment_get_ssao_direct_light_affect(p_render_data->environment);
 		uint32_t ss_flags = 0;
 		if (p_opaque_render_buffers) {
-			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO : 0;
 			ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
 
 			if (rd.is_valid()) {
 				Ref<RenderBufferDataForwardClustered> rb_data;
 				if (rd->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
 					rb_data = rd->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+					// The AO texture can outlive the pass when GI or its override changes.
+					if (rb_data.is_valid() && rb_data->ss_effects_data.ssao_this_view) {
+						ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO;
+					}
 					// An allocated SSR texture may belong to an earlier frame. GI can
 					// displace the native pass and then fail to produce reflections.
 					if (rb_data.is_valid() && rb_data->ss_effects_data.native_ssr_this_view) {
@@ -1565,6 +1568,21 @@ void RenderForwardClustered::setup_added_decal(const Transform3D &p_transform, c
 
 /* Render scene */
 
+bool RenderForwardClustered::_use_ssao_for_view(RID p_environment, bool p_using_amd_gi) {
+	if (!p_environment.is_valid() || !environment_get_ssao_enabled(p_environment)) {
+		return false;
+	}
+	// AMD GI already provides near-field occlusion. Only suppress the bitmask
+	// estimator for admitted GI views. Standard SSAO and horizon GTAO stay independent.
+	if (p_using_amd_gi && GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/ground_truth/visibility_bitmask") &&
+			!GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/ground_truth/force_with_amd_gi")) {
+		const RSE::EnvironmentSSAOMethod method = environment_get_ssao_method(p_environment);
+		return method != RSE::ENV_SSAO_METHOD_GROUND_TRUTH &&
+				(method != RSE::ENV_SSAO_METHOD_DEFAULT || GLOBAL_GET_CACHED(int, "rendering/environment/ssao/method") != 1);
+	}
+	return true;
+}
+
 bool RenderForwardClustered::_try_process_gtao(const Ref<RenderSceneBuffersRD> &p_render_buffers, RID p_environment, RID p_normal_buffer, const Projection &p_projection) {
 	const RSE::EnvironmentSSAOMethod method = environment_get_ssao_method(p_environment);
 	const bool requested = method == RSE::ENV_SSAO_METHOD_GROUND_TRUTH ||
@@ -2120,6 +2138,7 @@ void RenderForwardClustered::_pre_opaque_render_screen_effects(RenderDataRD *p_r
 			}
 		}
 
+		rb_data->ss_effects_data.ssao_this_view = p_use_ssao;
 		rb_data->ss_effects_data.native_ssr_this_view = p_use_ssr;
 		if (p_use_ssr) {
 			_process_ssr(rb, p_render_data->environment, p_normal_roughness_slices, p_render_data->scene_data->view_projection, p_render_data->scene_data->view_eye_offset, p_render_data->scene_data->cam_transform);
@@ -2364,7 +2383,7 @@ bool RenderForwardClustered::_prepare_scene_depth(RenderDataRD *p_render_data, c
 	uint32_t color_pass_flags = 0;
 	Vector<Color> depth_pass_clear;
 	bool using_separate_specular = false;
-	bool using_ssao = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssao_enabled(p_render_data->environment);
+	bool using_ssao = !is_reflection_probe && _use_ssao_for_view(p_render_data->environment, using_gi_motion);
 	bool using_ssr = false;
 	bool using_sscs = false;
 	const bool using_rt_shadows = !is_reflection_probe && is_raytraced_shadow_mask_available(p_render_data->render_buffers);
@@ -3431,7 +3450,7 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 		return;
 	}
 
-	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SSAO && rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
+	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SSAO && rb_data->ss_effects_data.ssao_this_view && rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
 		RID final = rb->get_texture_slice(RB_SCOPE_SSAO, RB_FINAL, 0, 0);
 		Size2i rtsize = texture_storage->render_target_get_size(render_target);
 		copy_effects->copy_to_fb_rect(final, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, true);

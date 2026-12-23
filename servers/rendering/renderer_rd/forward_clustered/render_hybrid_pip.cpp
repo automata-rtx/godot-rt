@@ -721,7 +721,7 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 		// Preparation initializes these inactive surfaces to empty depth. Warm
 		// their allocations/bindings before advertising ADS readiness, without
 		// reading the live scene or advancing the GI cache a second time.
-		const bool use_ssao = p_render_data->environment.is_valid() && environment_get_ssao_enabled(p_render_data->environment);
+		const bool use_ssao = _use_ssao_for_view(p_render_data->environment, true);
 		for (uint32_t i = 0; i < 2; i++) {
 			Ref<RenderBufferDataForwardClustered> forward = owner->regions[i]->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
 			const PreOpaqueView view{ owner->regions[i], forward };

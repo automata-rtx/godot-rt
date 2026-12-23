@@ -163,6 +163,7 @@ public:
 			RendererRD::SSEffects::SSILRenderBuffers ssil;
 			RendererRD::SSEffects::SSAORenderBuffers ssao;
 			RendererRD::SSEffects::SSRRenderBuffers ssr;
+			bool ssao_this_view = false;
 			bool native_ssr_this_view = false;
 			RendererRD::SSEffects::SSCSRenderBuffers sscs;
 		} ss_effects_data;
@@ -864,6 +865,7 @@ private:
 	void _render_shadow_end();
 
 	/* Render Scene */
+	bool _use_ssao_for_view(RID p_environment, bool p_using_amd_gi);
 	bool _try_process_gtao(const Ref<RenderSceneBuffersRD> &p_render_buffers, RID p_environment, RID p_normal_buffer, const Projection &p_projection);
 	void _process_ssao(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections);
 	void _process_ssil(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_environment, const RID *p_normal_buffers, const Projection *p_projections, const Transform3D &p_transform);

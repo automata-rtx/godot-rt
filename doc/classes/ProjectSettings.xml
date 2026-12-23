@@ -2988,6 +2988,9 @@
 		<member name="rendering/environment/ssao/fadeout_to" type="float" setter="" getter="" default="300.0">
 			Distance at which the screen-space ambient occlusion is fully faded out. Use this hide ambient occlusion from far away.
 		</member>
+		<member name="rendering/environment/ssao/ground_truth/force_with_amd_gi" type="bool" setter="" getter="" default="false">
+			Allows visibility bitmask ambient occlusion alongside AMD GI. The Environment must also enable SSAO and select Ground Truth with visibility bitmask enabled. Can be changed at runtime. Standard SSAO and continuous horizon shading are unaffected.
+		</member>
 		<member name="rendering/environment/ssao/ground_truth/intensity_scale" type="float" setter="" getter="" default="0.5">
 			Multiplies [member Environment.ssao_intensity] for Ground Truth. The default maps an intensity of 2.0 to 1.0.
 		</member>
