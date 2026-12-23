@@ -5418,9 +5418,19 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::pair_voxel_gi_ins
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_softshadow_projector_pairing(bool p_softshadow, bool p_projector) {
+	if (using_projectors == p_projector && using_softshadows == p_softshadow) {
+		return;
+	}
 	using_projectors = p_projector;
 	using_softshadows = p_softshadow;
-	_mark_dirty();
+
+	// Pairing only affects the two specialization bits copied into RenderElementInfo.
+	// Preserve the mesh/material caches and their pipeline registrations. If a real
+	// geometry change already discarded them, new surfaces use the flags above.
+	for (GeometryInstanceSurfaceDataCache *surface = surface_caches; surface; surface = surface->next) {
+		surface->sort.uses_projector = p_projector;
+		surface->sort.uses_softshadow = p_softshadow;
+	}
 }
 
 void RenderForwardClustered::_update_shader_quality_settings() {
