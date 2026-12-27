@@ -328,13 +328,19 @@ private:
 	RID prepare_environment(WorldData &p_data, const Environment &p_environment);
 	RID version;
 	String published_source;
+	using MaterialLayout = RaytracingMaterialSource::Layout;
+	MaterialLayout published_layout;
+	MaterialLayout requested_layout;
+	RaytracingMaterialSource::Projection material_projection;
+	uint64_t projected_frame = 0;
+	bool projection_valid = false;
 	// Render thread owns the version, its shader RIDs and all cleanup. The
 	// worker only creates pipelines from pinned shaders. It never reads a scene.
 	struct MaterialBuild {
 		RID version;
 		String source;
-		const RaytracingGIScene *scene = nullptr; // Render-thread identity only.
-		uint64_t revision = 0;
+		MaterialLayout layout;
+		bool speculative = false;
 		uint64_t start_usec = 0;
 		RID shaders[PASS_COUNT];
 		RID pipelines[PASS_COUNT];
@@ -355,9 +361,10 @@ private:
 	static void build_material_pipelines(void *p_data);
 	static void build_material_passes(void *p_data);
 	bool poll_material_build();
-	void start_material_build(const RaytracingGIScene *p_scene, uint64_t p_revision, const String &p_source);
+	void start_material_build(const MaterialLayout &p_layout, const String &p_source, bool p_speculative);
 	void free_material_build();
 	AMDGIPipelinePreparationState material_preparation;
+	AMDGIPipelinePreparationState prewarm_preparation;
 	bool material_failure_injected = false;
 	bool preparation_hold = false;
 	bool preparation_failed = false;
@@ -390,6 +397,7 @@ public:
 	static uint32_t get_region_guard_pixels();
 	static void clear(const Ref<RenderSceneBuffersRD> &p_buffers);
 	bool has_material_pipelines(const RaytracingGIScene &p_scene) const;
+	bool can_render_materials(const RaytracingGIScene &p_scene) const;
 	void prepare_scene_material_pipelines(const RaytracingGIScene &p_scene, bool p_hold);
 	Dictionary get_preparation_status(const RaytracingGIScene &p_scene) const;
 	bool suspend_material_pipelines();

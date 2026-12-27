@@ -493,7 +493,7 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	if (const char *reason = _hybrid_view_rejection(p_render_data)) {
 		return decline(reason);
 	}
-	if (!amd_gi || !rtgi_scene || !rtgi_scene->is_ready() || !amd_gi->has_material_pipelines(*rtgi_scene)) {
+	if (!amd_gi || !rtgi_scene || !rtgi_scene->is_ready() || !amd_gi->can_render_materials(*rtgi_scene)) {
 		return decline("amd_gi_preparing_or_unsupported", true);
 	}
 	_update_dirty_geometry_instances();
@@ -604,8 +604,9 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	if (!hybrid_compositor->is_valid()) {
 		return decline("composition_pipeline_unavailable");
 	}
+	retiring_hybrid_materials = false;
 	hybrid_gi->prepare_scene_material_pipelines(*rtgi_scene, false);
-	if (!hybrid_gi->has_material_pipelines(*rtgi_scene)) {
+	if (!hybrid_gi->can_render_materials(*rtgi_scene)) {
 		return decline("regional_material_pipelines_preparing", true);
 	}
 	Ref<HybridPiPData> owner;
@@ -816,6 +817,7 @@ bool RenderForwardClustered::_render_hybrid_scene(RenderDataRD *p_render_data, c
 	const bool rendered = hybrid_gi->render_regions(*rtgi_scene, parent, active ? regions : &uniform, active_count, logical, gi_environment);
 	Dictionary preparation = hybrid_gi->get_preparation_status(*rtgi_scene);
 	preparation["ready"] = bool(preparation["ready"]) && rendered;
+	preparation["rendering"] = rendered;
 	preparation["rendered_frame"] = frame;
 	parent->set_amd_gi_preparation_status(preparation);
 	ScenePassContext presentation;

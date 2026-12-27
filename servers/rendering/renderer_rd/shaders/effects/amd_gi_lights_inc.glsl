@@ -140,8 +140,11 @@ void prepare_light(uint light_index) {
 		if (light.position_area.w <= 0.0) {
 			keep = false;
 		} else {
-			color = gi_source_material_filtered(floatBitsToUint(light.edge2.w), floatBitsToUint(light.emission_tile.w), vec2(1.0 / 3.0), true, 0.0, true).emission.rgb;
-			keep = !all(equal(color, vec3(0))) || !finite_zero_proposal(light);
+			// Keep emitter identities stable across a material transition. A
+			// proxy has no valid proposal, even on a degenerate triangle.
+			vec4 emission = gi_source_material_filtered(floatBitsToUint(light.edge2.w), floatBitsToUint(light.emission_tile.w), vec2(1.0 / 3.0), true, 0.0, true).emission;
+			color = emission.rgb;
+			keep = emission.w >= 0.0 && (!all(equal(color, vec3(0))) || !finite_zero_proposal(light));
 		}
 		light_grid.data[GI_GRID_ENTRIES + emitter] = uvec4(floatBitsToUint(color), 0u);
 	}

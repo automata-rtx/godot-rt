@@ -326,7 +326,7 @@ void trace_reflection(ivec2 pixel, uint id) {
 #endif
 			value = hit.emission.rgb;
 			result.normal_distance.w = hit.position.w;
-		} else if (screen_lighting(hit, true, value)) {
+		} else if (hit.emission.w == 0.0 && screen_lighting(hit, true, value)) {
 #ifdef AMD_GI_REFLECTION_TRACE_RECORDING
 			diagnostic_source = 3u;
 #endif

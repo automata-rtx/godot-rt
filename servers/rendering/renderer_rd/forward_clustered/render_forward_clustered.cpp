@@ -1969,7 +1969,7 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 		// Preparation can span many frames. Do not fetch a nonexistent
 		// prepass texture while compiling or while this scene is suspended.
 		bool rendered = false;
-		if (rtgi_scene->is_ready() && amd_gi->has_material_pipelines(*rtgi_scene) && rb_data->has_normal_roughness() && rb->has_texture(RB_SCOPE_AMD_GI_GEOMETRY, SNAME("previous_position"))) {
+		if (rtgi_scene->is_ready() && amd_gi->can_render_materials(*rtgi_scene) && rb_data->has_normal_roughness() && rb->has_texture(RB_SCOPE_AMD_GI_GEOMETRY, SNAME("previous_position"))) {
 			RENDER_TIMESTAMP("AMD GI");
 			const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
 			const RendererRD::AMDGI::Environment gi_environment = _get_gi_environment(p_render_data, rb, exposure);
@@ -1977,6 +1977,7 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 		}
 		Dictionary preparation = amd_gi->get_preparation_status(*rtgi_scene);
 		preparation["ready"] = bool(preparation["ready"]) && rendered;
+		preparation["rendering"] = rendered;
 		preparation["rendered_frame"] = RSG::rasterizer->get_frame_number();
 		rb->set_amd_gi_preparation_status(preparation);
 		if (!rendered && (rb->has_custom_data(RB_SCOPE_AMD_GI) || rb->has_texture(RB_SCOPE_AMD_GI_GEOMETRY, SNAME("previous_position")) || rb->has_texture(RB_SCOPE_AMD_GI, SNAME("diffuse")))) {
@@ -1986,6 +1987,7 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 		Dictionary preparation;
 		preparation["state"] = RendererRD::AMDGI::is_enabled() ? "unavailable" : "disabled";
 		preparation["ready"] = false;
+		preparation["rendering"] = false;
 		preparation["rendered_frame"] = RSG::rasterizer->get_frame_number();
 		rb->set_amd_gi_preparation_status(preparation);
 		if (rb->has_custom_data(RB_SCOPE_AMD_GI) || rb->has_texture(RB_SCOPE_AMD_GI, SNAME("diffuse"))) {
@@ -2353,7 +2355,7 @@ bool RenderForwardClustered::_prepare_scene_depth(RenderDataRD *p_render_data, c
 	// An auxiliary view suspends GI without evicting the main view's pipelines.
 	const bool gi_ready = !is_reflection_probe && rb_data.is_valid() && rtgi_scene && rtgi_scene->is_ready();
 	const bool using_gi_motion = gi_ready && amd_gi && !p_render_data->scene_data->cam_orthogonal &&
-			amd_gi->has_material_pipelines(*rtgi_scene) && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
+			amd_gi->can_render_materials(*rtgi_scene) && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
 	const bool needs_gi_depth = using_gi_motion || (gi_ready && rtgi_validation);
 	bool motion_vectors_required;
 	if (using_debug_mvs || fg_motion) {
@@ -6113,7 +6115,7 @@ void RenderForwardClustered::configure_gi(RaytracingView &r_view) const {
 		return;
 	}
 	if (amd && !RendererRD::AMDGI::is_supported()) {
-		WARN_PRINT_ONCE("AMD GI needs half-float support, 38 storage buffers, 12 storage images, 8 color attachments and 32 KiB of compute shared memory.");
+		WARN_PRINT_ONCE("AMD GI needs half-float support, 38 storage buffers, 12 storage images, 28 samplers, material texture capacity, 8 color attachments and 32 KiB of compute shared memory.");
 		return;
 	}
 	r_view.gi_enabled = true;
@@ -6127,6 +6129,11 @@ void RenderForwardClustered::update_gi(RendererRD::RaytracingGeometry &geometry,
 		rtgi_scene = memnew(RendererRD::RaytracingGIScene);
 	}
 	rtgi_scene->update_scene(geometry, p_gi_instances, p_gi_lights, p_preparation_materials);
+	// Regional preparation is lazy. A loading hold or validator switch must
+	// also cancel any outstanding work for a previously requested optic.
+	if (hybrid_gi && (p_preparation_hold || !RendererRD::AMDGI::is_enabled())) {
+		retiring_hybrid_materials = true;
+	}
 	if (RendererRD::AMDGI::is_enabled()) {
 		if (!amd_gi) {
 			SWAP(amd_gi, idle_amd_gi);
@@ -6158,6 +6165,14 @@ void RenderForwardClustered::suspend_gi() {
 }
 
 void RenderForwardClustered::release_gi() {
+	// Detach both projections before the scene's material buffers go away.
+	// Device pipelines can stay resident, but scene identities cannot.
+	if (hybrid_gi) {
+		retiring_hybrid_materials = !hybrid_gi->suspend_material_pipelines();
+	}
+	if (amd_gi) {
+		amd_gi->suspend_material_pipelines();
+	}
 	if (rtgi_scene) {
 		memdelete(rtgi_scene);
 		rtgi_scene = nullptr;
@@ -6172,6 +6187,9 @@ void RenderForwardClustered::release_gi() {
 }
 
 void RenderForwardClustered::poll_idle_pipelines() {
+	if (retiring_hybrid_materials && hybrid_gi && hybrid_gi->suspend_material_pipelines()) {
+		retiring_hybrid_materials = false;
+	}
 	// Preserve the warm combination across scene changes without blocking on compilation.
 	if (idle_amd_gi && idle_amd_gi->suspend_material_pipelines() && !RendererRD::AMDGI::is_enabled()) {
 		memdelete(idle_amd_gi);

@@ -957,6 +957,7 @@ private:
 	class HybridPiPData;
 	RendererRD::HybridPiP *hybrid_compositor = nullptr;
 	RendererRD::AMDGI *hybrid_gi = nullptr;
+	bool retiring_hybrid_materials = false;
 	void _hybrid_region_data(RenderDataRD *p_parent, HybridPiPData &p_data, uint32_t p_region, const RendererRD::HybridPiPRegion &p_current, const RendererRD::HybridPiPRegion &p_previous);
 	RID _hybrid_depth_fb(const Ref<RenderBufferDataForwardClustered> &p_forward, bool p_motion);
 	void _pre_opaque_contact_region(RenderDataRD *p_region, RenderDataRD *p_parent, bool p_enabled);
