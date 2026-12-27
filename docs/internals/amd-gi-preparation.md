@@ -15,20 +15,21 @@ dedicated low-priority thread and up to three child workers create the driver
 pipelines from pinned shader RIDs. A shared atomic work cursor schedules the nine
 material-heavy passes first. Each worker owns disjoint output slots; publication
 waits for all workers. The default is `clamp(logical_processors / 2, 1, 4)`;
-`GODOT_AMD_GI_PIPELINE_WORKERS=1..4` is a diagnostic override. Forward+ uses native
-lighting and configured native reflections until scene
-collection publishes a complete set matching the current material revision.
-Builds in flight never access gameplay, scene or viewport data. When revisions
-change, stop between driver calls and prepare only the newest request. Dispose
-of partial pipelines and shader versions on the render thread.
+`GODOT_AMD_GI_PIPELINE_WORKERS=1..4` is a diagnostic override. Main and regional pipelines
+share the driver worker budget. Speculation takes one slot. Forward+ uses native
+lighting for cold start. One immutable build continues through ordinary additions,
+with only the latest requested layout queued per owner. Cancel on hold, invalid
+layout or registry retirement. Project a candidate against this frame before
+swapping all passes on the render thread. A useful intermediate may publish
+before the newest request finishes. Never block for a queued driver job.
 
 An empty scene invalidates the scene/revision key. While GI stays enabled, one
 completed version can be reused across scenes after comparing the entire generated
 source, including material case numbering and texture array capacities. An inactive
 worker retires without blocking the level transition. Final renderer shutdown
 joins it before device teardown. Matching failures retry after 1/2/4/8/16/30
-seconds (capped), with warnings limited to the first three. A changed request can
-retry immediately. Verbose logs identify registered material IDs, shader paths,
+seconds (capped), with warnings limited to the first three. Retry state is keyed by registry
+epoch so streaming edits cannot defeat backoff. Speculation has its own backoff. Verbose logs identify registered material IDs, shader paths,
 code hashes, descriptor/source revisions, per-pass driver time, and bytecode or
 resident cache hits. Bytecode hits alone do not guarantee quick driver compilation.
 `RaytracingMaterialSource` uses content-hash shader IDs with collision rejection,
@@ -36,6 +37,30 @@ sorted shader definitions, and sampler-type-based descriptor bindings. This make
 an identical material set independent of normal discovery order; a hash collision
 can change cache ordering but never aliases shaders. Descriptor capacities remain
 part of the source identity. Do not restore discovery-order IDs when porting.
+
+Keep `amd_gi_texture_budget.h` and the RenderingDevice aggregate stage limit
+with the material source adapter. In `end_frame` count live images (at least one
+per declared type) before reserving 2D slots. Preserve capacity across frames
+unless device pressure forces reclamation. Main and regional layouts have
+separate limits and high water marks. At 80% 2D use for 30 updates with reserve
+enabled, predict the next tier within the remaining descriptor budget. Keep a
+warmed tier through shader changes where it still fits. Real overflow is bounded.
+Recheck fixed bindings against all variants when changing layouts.
+
+Each AMDGI owner projects current inputs onto its published layout, keyed by
+registry epoch and frame. Use current dense buffers directly when compatible.
+Otherwise repack whole visible materials into per-owner typed tables and a
+separate context/index buffer. Preserve incumbents first, then favor cutouts and
+emission within each priority. Roll back every type on a failed admission. Keep
+index-buffer device-address dependencies in grouped and individual dispatches.
+Never bind a wider table or stale device addresses to an old program.
+
+Shader ID UINT32_MAX bypasses source dereferences. Zero alpha rejects unresolved
+cutout hits. Opaque triangles retain occlusion and neutral bounce. The negative
+emission marker suppresses feedback and emitter classification while preserving
+light indices. Keep the GI prepass, motion vectors, screen and world history
+active during compatible draws. A version swap invalidates descriptor reuse.
+Keep `rendering` (actual draw) separate from `ready` (full coverage plus draw).
 
 `scenario_set_amd_gi_preparation` stores material RIDs and a compilation hold on
 the scenario. Scene collection stages those materials using the same transport
@@ -74,9 +99,9 @@ Forward+ joins compilation workers and releases GI users before the shared geome
 
 Stage hidden and emission-enabled variants; reorder identical material discovery;
 mutate uniforms without changing source; replace a scene during compilation;
-inject failure/retry; exit while workers are active. Require native fallback until
-the complete current revision is published and a successful GI draw establishes
-readiness. Test cold and separate-process cached launches and backup-cache recovery.
+inject failure/retry; exit while workers are active. Require uninterrupted GI after startup,
+zero temporary surfaces after convergence, and no false readiness on failures.
+See the [continuity fixture](../validation/amd-gi/continuity/README.md). Test cold and separate-process cached launches and backup-cache recovery.
 Shader bytecode reuse is not proof of a driver pipeline cache hit. See [test coverage](amd-gi.md#verification).
 Do not import one project's loading overlay,
 pause policy or eight-frame settle count as an engine requirement.

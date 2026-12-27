@@ -1705,7 +1705,7 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 		// Preparation can span many frames. Do not fetch a nonexistent
 		// prepass texture while compiling or while this scene is suspended.
 		bool rendered = false;
-		if (rtgi_scene->is_ready() && amd_gi->has_material_pipelines(*rtgi_scene) && rb_data->has_normal_roughness() && rb->has_texture(RB_SCOPE_AMD_GI_GEOMETRY, SNAME("previous_position"))) {
+		if (rtgi_scene->is_ready() && amd_gi->can_render_materials(*rtgi_scene) && rb_data->has_normal_roughness() && rb->has_texture(RB_SCOPE_AMD_GI_GEOMETRY, SNAME("previous_position"))) {
 			RENDER_TIMESTAMP("AMD GI");
 			const float exposure = p_render_data->camera_attributes.is_valid() ? RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_render_data->camera_attributes) : 1.0f;
 			const RendererRD::AMDGI::Environment gi_environment = _get_gi_environment(p_render_data, rb, exposure);
@@ -1713,6 +1713,7 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 		}
 		Dictionary preparation = amd_gi->get_preparation_status(*rtgi_scene);
 		preparation["ready"] = bool(preparation["ready"]) && rendered;
+		preparation["rendering"] = rendered;
 		preparation["rendered_frame"] = RSG::rasterizer->get_frame_number();
 		rb->set_amd_gi_preparation_status(preparation);
 		if (!rendered && (rb->has_custom_data(RB_SCOPE_AMD_GI) || rb->has_texture(RB_SCOPE_AMD_GI_GEOMETRY, SNAME("previous_position")) || rb->has_texture(RB_SCOPE_AMD_GI, SNAME("diffuse")))) {
@@ -1722,6 +1723,7 @@ void RenderForwardClustered::_pre_opaque_render_raytraced_gi(RenderDataRD *p_ren
 		Dictionary preparation;
 		preparation["state"] = RendererRD::AMDGI::is_enabled() ? "unavailable" : "disabled";
 		preparation["ready"] = false;
+		preparation["rendering"] = false;
 		preparation["rendered_frame"] = RSG::rasterizer->get_frame_number();
 		rb->set_amd_gi_preparation_status(preparation);
 		if (rb->has_custom_data(RB_SCOPE_AMD_GI) || rb->has_texture(RB_SCOPE_AMD_GI, SNAME("diffuse"))) {
@@ -2041,7 +2043,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// An auxiliary view suspends GI without evicting the main view's pipelines.
 	const bool gi_ready = !is_reflection_probe && rb_data.is_valid() && rtgi_scene && rtgi_scene->is_ready();
 	const bool using_gi_motion = gi_ready && amd_gi && !p_render_data->scene_data->cam_orthogonal &&
-			amd_gi->has_material_pipelines(*rtgi_scene) && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
+			amd_gi->can_render_materials(*rtgi_scene) && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
 	const bool needs_gi_depth = using_gi_motion || (gi_ready && rtgi_validation);
 	bool motion_vectors_required;
 	if (using_debug_mvs) {
@@ -5507,6 +5509,10 @@ void RenderForwardClustered::suspend_gi() {
 }
 
 void RenderForwardClustered::release_gi() {
+	// Retire scene bindings before freeing the source registry.
+	if (amd_gi) {
+		amd_gi->suspend_material_pipelines();
+	}
 	if (rtgi_scene) {
 		memdelete(rtgi_scene);
 		rtgi_scene = nullptr;

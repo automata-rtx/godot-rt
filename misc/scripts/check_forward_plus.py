@@ -103,11 +103,14 @@ def _check_raytracing(rd: Path) -> None:
         or not slots[0].endswith("buffer GISources")
         or not slots[1].endswith("buffer GISourceGlobalUniforms")
         or not all(slots[i].startswith("uniform sampler ") for i in range(2, 14))
-        or "UNIFORM_TYPE_STORAGE_BUFFER, 0, context_buffer" not in source
+        or "UNIFORM_TYPE_STORAGE_BUFFER, 0, p_projection.direct ? context_buffer : p_projection.context_buffer" not in source
         or "UNIFORM_TYPE_STORAGE_BUFFER, 1, MaterialStorage::" not in source
         or "append_uniforms(r_uniforms, 2)" not in source
         or "itos(14 + int(array.type))" not in source
-        or "UNIFORM_TYPE_TEXTURE, 14 + int(array.type)" not in source
+        or "UNIFORM_TYPE_TEXTURE, 14 + int(table.type)" not in source
+        or "const Table &table = p_projection.layout.tables[i]" not in source
+        or "const Table &array = p_layout.tables[i]" not in source
+        or "index < table.capacity" not in source
     ):
         raise ValueError("AMD GI generated material set 1 disagrees with the native bindings")
     if (

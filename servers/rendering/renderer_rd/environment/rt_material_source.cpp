@@ -30,13 +30,22 @@
 
 #include "rt_material_source.h"
 
+#include "amd_gi_texture_budget.h"
+#include "core/config/project_settings.h"
 #include "core/os/os.h"
+#include "core/templates/safe_refcount.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/rendering_server.h"
 
 using namespace RendererRD;
+
+static SafeNumeric<uint64_t> material_source_epoch;
+
+RaytracingMaterialSource::RaytracingMaterialSource() :
+		epoch(material_source_epoch.increment()) {
+}
 
 String RaytracingMaterialSource::texture_expression(void *p_context, const StringName &p_name, const String &p_index) {
 	const TextureContext &context = *static_cast<TextureContext *>(p_context);
@@ -337,6 +346,10 @@ Error RaytracingMaterialSource::prepare_material(RID p_material, Context &r_cont
 			if (*id == UINT32_MAX) {
 				return ERR_UNAVAILABLE;
 			}
+			if (material.shader != *id || material.frame + 1 != frame) {
+				material.first_frame = 0;
+			}
+			material.sensitive = native.uses_alpha || native.uses_alpha_clip || native.uses_discard || native.uses_emission;
 			material.shader = *id;
 			material.code = native.code;
 			const MaterialStorage::MaterialData::RaytracingInputs inputs = data->get_raytracing_inputs();
@@ -344,14 +357,21 @@ Error RaytracingMaterialSource::prepare_material(RID p_material, Context &r_cont
 			Vector<uint32_t> indices;
 			const Vector<RID> &textures = inputs.textures;
 			uint32_t index = 0;
+			bool missing = false;
 			for (const auto &texture : native.texture_uniforms) {
 				const int array_index = texture_array(texture.type, data->get_default_texture_id(texture.type, texture.hint));
 				TextureArray &array = texture_arrays.write[array_index];
 				for (int element = 0; element < MAX(texture.array_size, 1); element++) {
 					ERR_FAIL_COND_V(index >= uint32_t(textures.size()), ERR_BUG);
 					RID texture_rid = textures[index++];
-					ERR_FAIL_COND_V(texture_rid.is_null(), ERR_UNAVAILABLE);
+					// Unset uniforms already carry Godot's authored hint default.
+					// A temporarily absent streamed view must not become a live slot.
 					uint32_t *slot = array.indices.getptr(texture_rid);
+					if (!slot && (texture_rid.is_null() || !rd->texture_is_valid(texture_rid))) {
+						missing = true;
+						indices.push_back(0);
+						continue;
+					}
 					if (!slot) {
 						array.indices.insert(texture_rid, array.textures.size());
 						array.textures.push_back(texture_rid);
@@ -376,7 +396,7 @@ Error RaytracingMaterialSource::prepare_material(RID p_material, Context &r_cont
 			}
 			material.context.uniform_address = rd->buffer_get_device_address(material.uniforms);
 			material.context.texture_address = rd->buffer_get_device_address(material.indices);
-			material.context.info[0] = material.shader;
+			material.context.info[0] = missing ? UINT32_MAX : material.shader;
 			material.context.info[3] = native.uses_world_coordinates ? 4u : 0u;
 			static const bool validate = !OS::get_singleton()->get_environment("GODOT_AMD_GI_VALIDATE_SCENE_CACHE").is_empty();
 			if (validate) {
@@ -409,6 +429,16 @@ Error RaytracingMaterialSource::prepare_surface_uncached(RID p_material, RID p_m
 	ERR_FAIL_COND_V(layout_error != OK, layout_error);
 	context.uniform_address = material_context.uniform_address;
 	context.texture_address = material_context.texture_address;
+	// CPU lookup key for compatible projections, also retained with MultiMeshes.
+	context.reserved = p_material.get_id();
+	if (material_context.info[0] != 0 && material_context.info[0] != UINT32_MAX) {
+		// Staging a shader while hidden does not make it an incumbent when
+		// competing with surfaces that were already rendered last update.
+		Material &material = materials[p_material];
+		if (!material.first_frame) {
+			material.first_frame = frame;
+		}
+	}
 	context.info[0] = material_context.info[0];
 	context.info[3] |= material_context.info[3];
 	r_context = context;
@@ -551,15 +581,26 @@ Error RaytracingMaterialSource::surface_context(RID p_mesh, uint32_t p_surface, 
 	return OK;
 }
 
+uint32_t RaytracingMaterialSource::texture_limit(bool p_regional) {
+	RD *rd = RD::get_singleton();
+	const uint64_t sampled = MIN(rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE), rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET));
+	uint64_t resources = rd->limit_get(RD::LIMIT_MAX_RESOURCES_PER_SHADER_STAGE);
+#ifdef TOOLS_ENABLED
+	// Exercise constrained layouts on high-end GPUs without overriding device safety.
+	static const int64_t test_limit = OS::get_singleton()->get_environment("GODOT_AMD_GI_TEST_STAGE_RESOURCES").to_int();
+	if (test_limit > 0) {
+		resources = MIN(resources, uint64_t(test_limit));
+	}
+#endif
+	return AMDGITextureBudget::limit(sampled, resources, p_regional);
+}
+
 bool RaytracingMaterialSource::end_frame() {
 	contexts.resize(context_cursor);
 	RD *rd = RD::get_singleton();
-	for (TextureArray &array : texture_arrays) {
-		if (array.textures.size() > int(array.capacity)) {
-			array.capacity = Math::next_power_of_2(uint32_t(array.textures.size()));
-			shader_revision++;
-		}
-	}
+	const uint32_t reserve = CLAMP(int64_t(GLOBAL_GET("rendering/global_illumination/amd_gi/material_texture_reserve")), int64_t(0), int64_t(AMDGITextureBudget::MAX_RESERVE));
+	update_layout(false, reserve);
+	update_layout(true, reserve);
 	if (context_buffer.is_null() || contexts.size() > context_capacity) {
 		if (context_buffer.is_valid()) {
 			rd->free_rid(context_buffer);
@@ -624,7 +665,11 @@ bool RaytracingMaterialSource::end_frame() {
 	}
 	// Remove resources once their source is no longer in the collected scene.
 	LocalVector<RID> expired;
+	missing_contexts = 0;
 	for (const auto &entry : materials) {
+		if (entry.value.frame == frame && entry.value.context.info[0] == UINT32_MAX) {
+			missing_contexts++;
+		}
 		if (entry.value.frame != frame) {
 			if (entry.value.uniforms.is_valid()) {
 				rd->free_rid(entry.value.uniforms);
@@ -660,42 +705,403 @@ bool RaytracingMaterialSource::end_frame() {
 	return true;
 }
 
-String RaytracingMaterialSource::get_shader_source() const {
+String RaytracingMaterialSource::get_shader_source(const Layout &p_layout) const {
 	String source;
-	for (int i = 0; i < texture_arrays.size(); i++) {
-		const TextureArray &array = texture_arrays[i];
+	for (int i = 0; i < p_layout.tables.size(); i++) {
+		const Table &array = p_layout.tables[i];
 		String type = ShaderLanguage::get_datatype_name(array.type);
 		source += "layout(set=1,binding=" + itos(14 + int(array.type)) + ") uniform " + type.replace("sampler", "texture") + " gi_source_" + type + "[" + itos(array.capacity) + "];\n";
 	}
-	for (const Shader &compiled : shaders) {
+	for (const Shader &compiled : p_layout.shaders) {
 		source += compiled.source;
 	}
 	source += "GISourceMaterial gi_source_material_filtered(uint instance, uint primitive, vec2 barycentrics, bool front_face, float lod, bool filtered) {\n gi_source_lod = lod;\n gi_source_filtered = filtered;\n switch (gi_sources.data[instance].info.x) {\n";
-	for (const Shader &compiled : shaders) {
+	for (const Shader &compiled : p_layout.shaders) {
 		source += "case " + itos(compiled.id) + "u: return rtm" + itos(compiled.id) + "_evaluate(instance, primitive, barycentrics, front_face);\n";
 	}
+	source += "case 4294967295u: return GISourceMaterial(vec4(0.18,0.18,0.18,0.0), vec4(0,0,0,-1), vec4(1,1,0,0));\n";
 	source += "default: return GISourceMaterial(vec4(1), vec4(0), vec4(1,1,0,0));\n }\n}\n";
 	source += "GISourceMaterial gi_source_material(uint instance, uint primitive, vec2 barycentrics, bool front_face, float lod) { return gi_source_material_filtered(instance, primitive, barycentrics, front_face, lod, false); }\n";
 	return source;
 }
 
-void RaytracingMaterialSource::append_uniforms(LocalVector<RD::Uniform> &r_uniforms) const {
+int RaytracingMaterialSource::Layout::find_table(ShaderLanguage::DataType p_type) const {
+	for (int i = 0; i < tables.size(); i++) {
+		if (tables[i].type == p_type) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+const RaytracingMaterialSource::Shader *RaytracingMaterialSource::Layout::find_shader(uint32_t p_id) const {
+	Shader key;
+	key.id = p_id;
+	const int index = shaders.bsearch(key, true);
+	return index < shaders.size() && shaders[index].id == p_id ? &shaders[index] : nullptr;
+}
+
+bool RaytracingMaterialSource::Layout::covers(const Layout &p_other) const {
+	if (!valid || !p_other.valid || epoch != p_other.epoch || shaders.size() < p_other.shaders.size()) {
+		return false;
+	}
+	// IDs are collision-resolved and never reused within a source epoch.
+	if (shaders.ptr() != p_other.shaders.ptr()) {
+		for (const Shader &shader : p_other.shaders) {
+			if (!find_shader(shader.id)) {
+				return false;
+			}
+		}
+	}
+	for (const Table &table : p_other.tables) {
+		const int i = find_table(table.type);
+		if (i < 0 || tables[i].capacity < table.capacity) {
+			return false;
+		}
+	}
+	return true;
+}
+
+const RaytracingMaterialSource::TextureArray *RaytracingMaterialSource::find_array(ShaderLanguage::DataType p_type) const {
+	for (const TextureArray &array : texture_arrays) {
+		if (array.type == p_type) {
+			return &array;
+		}
+	}
+	return nullptr;
+}
+
+void RaytracingMaterialSource::update_layout(bool p_regional, uint32_t p_reserve) {
+	const uint32_t limit = texture_limit(p_regional);
+	Layout next;
+	next.epoch = epoch;
+	next.valid = limit > 0;
+	AMDGITextureBudget budget;
+	for (const TextureArray &array : texture_arrays) {
+		budget.count(array.textures.size(), array.capacity[p_regional]);
+	}
+	// Each pipeline owns a separate high water mark, even if a scope is idle.
+	// If live use no longer fits, keep the existing split and fill spare slots.
+	next.overflow = !budget.fit(limit, limit);
+	uint32_t remaining = limit;
+	for (int i = 0; i < texture_arrays.size() && remaining > 0; i++) {
+		TextureArray &array = texture_arrays.write[i];
+		const bool is_2d = array.type == ShaderLanguage::TYPE_SAMPLER2D;
+		uint32_t &capacity = array.capacity[p_regional];
+		uint32_t slots;
+		if (next.overflow) {
+			const uint32_t others = MIN(uint32_t(texture_arrays.size() - i - 1), remaining - 1);
+			// Reclaim unused padding first. Holding an empty 2D reserve
+			// must not crowd out a live array, volume or cube table.
+			const uint32_t live = MAX(uint32_t(array.textures.size()), 1u);
+			slots = MIN(MIN(capacity, live), remaining - others);
+		} else {
+			slots = budget.allocate(array.textures.size(), capacity, is_2d ? p_reserve : 0);
+		}
+		remaining -= slots;
+		next.tables.push_back({ array.type, slots });
+	}
+	if (next.overflow) {
+		for (int i = 0; i < next.tables.size() && remaining; i++) {
+			Table &table = next.tables.write[i];
+			const uint32_t live = texture_arrays[i].textures.size();
+			if (live > table.capacity) {
+				const uint32_t extra = MIN(remaining, live - table.capacity);
+				table.capacity += extra;
+				remaining -= extra;
+			}
+		}
+	}
+	next.shaders = shaders;
+	if (next.tables.size() < texture_arrays.size()) {
+		// A small device may lack even one descriptor per type. Only compile
+		// cases with all declarations present, leaving other surfaces proxies.
+		next.shaders.clear();
+		for (const Shader &shader : shaders) {
+			bool supported = true;
+			for (const auto &texture : shader.textures) {
+				supported &= next.find_table(texture.type) >= 0;
+			}
+			if (supported) {
+				next.shaders.push_back(shader);
+			}
+		}
+	}
+	for (int i = 0; i < next.tables.size(); i++) {
+		const Table &table = next.tables[i];
+		TextureArray &array = texture_arrays.write[i];
+		if (array.capacity[p_regional] != table.capacity) {
+			array.capacity[p_regional] = table.capacity;
+			if (!p_regional) {
+				shader_revision++;
+			}
+			print_verbose(vformat("AMD GI material texture table type=%d live=%d capacity=%d limit=%d revision=%d regional=%s", int(array.type), array.textures.size(), table.capacity, limit, shader_revision, p_regional));
+		}
+		next.texture_capacity += table.capacity;
+		if (table.type == ShaderLanguage::TYPE_SAMPLER2D) {
+			next.texture_2d_capacity = table.capacity;
+			texture_2d_count = array.textures.size();
+		}
+	}
+	next.revision = shader_revision;
+	layouts[p_regional] = next;
+	const uint32_t cap = next.texture_2d_capacity;
+	uint32_t &age = pressure[p_regional];
+	const bool busy = p_reserve && cap && remaining && !next.overflow && uint64_t(texture_2d_count) * 5 >= uint64_t(cap) * 4;
+	age = busy ? MIN(age + 1, 30u) : 0;
+	if (age == 30) {
+		const uint32_t extra = MIN(remaining, Math::next_power_of_2(cap + 1) - cap);
+		next.tables.write[next.find_table(ShaderLanguage::TYPE_SAMPLER2D)].capacity += extra;
+		next.texture_capacity += extra;
+		next.texture_2d_capacity += extra;
+	}
+	predicted[p_regional] = next;
+}
+
+RaytracingMaterialSource::Layout RaytracingMaterialSource::get_layout(bool p_regional, bool p_predict) const {
+	return p_predict ? predicted[p_regional] : layouts[p_regional];
+}
+
+void RaytracingMaterialSource::Projection::inherit(const Projection &p_other) {
+	frame = p_other.frame;
+	epoch = p_other.epoch;
+	admitted = p_other.admitted;
+	direct = p_other.direct;
+}
+
+void RaytracingMaterialSource::Projection::swap(Projection &p_other) {
+	SWAP(layout, p_other.layout);
+	SWAP(epoch, p_other.epoch);
+	SWAP(frame, p_other.frame);
+	SWAP(direct, p_other.direct);
+	SWAP(admitted, p_other.admitted);
+	SWAP(textures, p_other.textures);
+	SWAP(context_buffer, p_other.context_buffer);
+	SWAP(index_buffer, p_other.index_buffer);
+	SWAP(context_capacity, p_other.context_capacity);
+	SWAP(index_capacity, p_other.index_capacity);
+	SWAP(fallback_count, p_other.fallback_count);
+}
+
+void RaytracingMaterialSource::Projection::clear() {
+	if (context_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(context_buffer);
+	}
+	if (index_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(index_buffer);
+	}
+	context_buffer = RID();
+	index_buffer = RID();
+	context_capacity = index_capacity = fallback_count = 0;
+	layout = {};
+	textures.clear();
+	admitted.clear();
+	direct = false;
+	epoch = frame = 0;
+}
+
+bool RaytracingMaterialSource::project(const Layout &p_layout, Projection &r_projection) const {
+	ERR_FAIL_COND_V(!p_layout.valid || p_layout.epoch != epoch || context_buffer.is_null(), false);
+	// The registry is append-only within an epoch. Equal lengths here
+	// therefore imply identical cases, including when the COW vectors differ.
+	bool direct = !missing_contexts && p_layout.shaders.size() == shaders.size();
+	for (const TextureArray &array : texture_arrays) {
+		const int i = p_layout.find_table(array.type);
+		if (i < 0 || uint32_t(array.textures.size()) > p_layout.tables[i].capacity) {
+			direct = false;
+			break;
+		}
+	}
+	if (direct) {
+		// No extra buffer, per-instance walk or GPU upload in steady state.
+		if (!r_projection.direct) {
+			r_projection.clear();
+		}
+		r_projection.layout = p_layout;
+		r_projection.epoch = epoch;
+		r_projection.frame = frame;
+		r_projection.direct = true;
+		return true;
+	}
+
+	struct Candidate {
+		RID rid;
+		const Material *material;
+		bool incumbent;
+		bool operator<(const Candidate &p_other) const {
+			if (incumbent != p_other.incumbent) {
+				return incumbent;
+			}
+			if (material->sensitive != p_other.material->sensitive) {
+				return material->sensitive;
+			}
+			return rid < p_other.rid;
+		}
+	};
+	// Rebuild from current visible contexts, never an old GPU scene. Prepared
+	// but unseen assets may grow the target layout; they cannot evict a hit.
+	LocalVector<Candidate> candidates;
+	HashMap<RID, uint32_t> offsets;
+	for (const Context &context : contexts) {
+		if (!context.info[0] || context.info[0] == UINT32_MAX) {
+			continue;
+		}
+		const RID rid = RID::from_uint64(context.reserved);
+		if (offsets.has(rid)) {
+			continue;
+		}
+		offsets.insert(rid, UINT32_MAX);
+		const Material *material = materials.getptr(rid);
+		ERR_FAIL_COND_V(!material || material->frame != frame || material->shader != context.info[0], false);
+		const uint32_t *prior = r_projection.admitted.getptr(rid);
+		const bool incumbent = epoch == r_projection.epoch && material->first_frame != 0 && material->first_frame <= r_projection.frame && (r_projection.direct || (prior && *prior == material->shader));
+		candidates.push_back({ rid, material, incumbent });
+	}
+	candidates.sort();
+	Vector<Vector<RID>> textures;
+	textures.resize(p_layout.tables.size());
+	LocalVector<HashMap<RID, uint32_t>> slots;
+	slots.resize(p_layout.tables.size());
+	LocalVector<uint32_t> checkpoint;
+	checkpoint.resize(p_layout.tables.size());
+	HashMap<RID, uint32_t> admitted;
+	LocalVector<uint32_t> indices;
+	for (const Candidate &candidate : candidates) {
+		const Material &material = *candidate.material;
+		const Shader *shader = p_layout.find_shader(material.shader);
+		if (!shader) {
+			continue;
+		}
+		const uint32_t offset = indices.size();
+		for (int i = 0; i < textures.size(); i++) {
+			checkpoint[i] = textures[i].size();
+		}
+		bool fits = true;
+		uint32_t index = 0;
+		for (const auto &uniform : shader->textures) {
+			const int i = p_layout.find_table(uniform.type);
+			const TextureArray *array = find_array(uniform.type);
+			ERR_FAIL_COND_V(!array || i < 0, false);
+			Vector<RID> &bound = textures.write[i];
+			for (int element = 0; element < MAX(uniform.array_size, 1); element++) {
+				ERR_FAIL_COND_V(index >= uint32_t(material.texture_indices.size()), false);
+				const uint32_t dense = material.texture_indices[index++];
+				ERR_FAIL_COND_V(dense >= uint32_t(array->textures.size()), false);
+				const RID texture = array->textures[dense];
+				const uint32_t *slot = slots[i].getptr(texture);
+				if (!slot) {
+					if (uint32_t(bound.size()) >= p_layout.tables[i].capacity) {
+						fits = false;
+						break;
+					}
+					slot = &slots[i].insert(texture, bound.size())->value;
+					bound.push_back(texture);
+				}
+				indices.push_back(*slot);
+			}
+			if (!fits) {
+				break;
+			}
+		}
+		if (!fits) {
+			// Roll back ALL types so a rejected material costs no slots.
+			indices.resize(offset);
+			for (int i = 0; i < textures.size(); i++) {
+				Vector<RID> &bound = textures.write[i];
+				for (uint32_t j = checkpoint[i]; j < uint32_t(bound.size()); j++) {
+					slots[i].erase(bound[j]);
+				}
+				bound.resize(checkpoint[i]);
+			}
+			continue;
+		}
+		ERR_FAIL_COND_V(index != uint32_t(material.texture_indices.size()), false);
+		offsets[candidate.rid] = offset;
+		admitted.insert(candidate.rid, material.shader);
+	}
+
+	RD *rd = RD::get_singleton();
+	auto ensure = [&](RID &r_buffer, uint32_t &r_capacity, uint64_t p_bytes, BitField<RD::BufferCreationBits> p_flags) {
+		if (p_bytes > UINT32_MAX) {
+			return false;
+		}
+		if (r_capacity < p_bytes || r_buffer.is_null()) {
+			if (r_buffer.is_valid()) {
+				rd->free_rid(r_buffer);
+			}
+			// Grow geometrically so bursts of new materials don't replace
+			// both address-bearing buffers every frame.
+			const uint32_t requested = MAX(uint32_t(p_bytes), 16u);
+			r_capacity = requested > (1u << 31) ? requested : Math::next_power_of_2(requested);
+			r_buffer = rd->storage_buffer_create(r_capacity, {}, 0, p_flags);
+		}
+		return r_buffer.is_valid();
+	};
+	const uint64_t bytes = indices.size() * sizeof(uint32_t);
+	ERR_FAIL_COND_V(!ensure(r_projection.index_buffer, r_projection.index_capacity, bytes, RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT), false);
+	if (bytes) {
+		ERR_FAIL_COND_V(rd->buffer_update(r_projection.index_buffer, 0, bytes, indices.ptr()) != OK, false);
+	}
+	const uint64_t base = rd->buffer_get_device_address(r_projection.index_buffer);
+	ERR_FAIL_COND_V(!base, false);
+	LocalVector<Context> projected;
+	projected.resize(contexts.size());
+	uint32_t fallback_count = 0;
+	for (uint32_t i = 0; i < contexts.size(); i++) {
+		Context &context = projected[i];
+		context = contexts[i];
+		if (!context.info[0]) {
+			continue;
+		}
+		const uint32_t *offset = offsets.getptr(RID::from_uint64(context.reserved));
+		if (context.info[0] == UINT32_MAX || !offset || *offset == UINT32_MAX) {
+			context.info[0] = UINT32_MAX;
+			context.uniform_address = context.texture_address = context.attribute_address = 0;
+			fallback_count++;
+		} else if (*offset < indices.size()) {
+			context.texture_address = base + *offset * sizeof(uint32_t);
+		}
+	}
+	const float header[4] = { float(RendererCompositorRD::get_singleton()->get_total_time()), float(contexts.size()), 0, 0 };
+	const uint64_t payload = contexts.size() * sizeof(Context);
+	ERR_FAIL_COND_V(!ensure(r_projection.context_buffer, r_projection.context_capacity, sizeof(header) + payload, 0), false);
+	ERR_FAIL_COND_V(rd->buffer_update(r_projection.context_buffer, 0, sizeof(header), header) != OK, false);
+	if (payload) {
+		ERR_FAIL_COND_V(rd->buffer_update(r_projection.context_buffer, sizeof(header), payload, projected.ptr()) != OK, false);
+	}
+	r_projection.layout = p_layout;
+	r_projection.epoch = epoch;
+	r_projection.frame = frame;
+	r_projection.direct = false;
+	r_projection.admitted = std::move(admitted);
+	r_projection.textures = std::move(textures);
+	r_projection.fallback_count = fallback_count;
+	return true;
+}
+
+void RaytracingMaterialSource::append_uniforms(LocalVector<RD::Uniform> &r_uniforms, const Projection &p_projection) const {
 	MaterialStorage::get_singleton()->samplers_rd_get_default().append_uniforms(r_uniforms, 2);
-	RD::Uniform contexts_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, context_buffer);
+	RD::Uniform contexts_uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_projection.direct ? context_buffer : p_projection.context_buffer);
 	r_uniforms.push_back(contexts_uniform);
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, MaterialStorage::get_singleton()->global_shader_uniforms_get_storage_buffer()));
-	for (int i = 0; i < texture_arrays.size(); i++) {
-		const TextureArray &array = texture_arrays[i];
-		RD::Uniform textures(RD::UNIFORM_TYPE_TEXTURE, 14 + int(array.type), Vector<RID>());
-		for (uint32_t index = 0; index < array.capacity; index++) {
-			textures.append_id(index < uint32_t(array.textures.size()) ? array.textures[index] : array.fallback);
+	for (int i = 0; i < p_projection.layout.tables.size(); i++) {
+		const Table &table = p_projection.layout.tables[i];
+		const TextureArray *array = find_array(table.type);
+		ERR_FAIL_NULL(array);
+		const Vector<RID> &bound = p_projection.direct ? array->textures : p_projection.textures[i];
+		RD::Uniform textures(RD::UNIFORM_TYPE_TEXTURE, 14 + int(table.type), Vector<RID>());
+		for (uint32_t index = 0; index < table.capacity; index++) {
+			textures.append_id(index < uint32_t(bound.size()) ? bound[index] : array->fallback);
 		}
 		r_uniforms.push_back(textures);
 	}
 }
 
-void RaytracingMaterialSource::add_buffer_reads(RD::ComputeListID p_list) const {
+void RaytracingMaterialSource::add_buffer_reads(RD::ComputeListID p_list, const Projection &p_projection) const {
 	RD *rd = RD::get_singleton();
+	if (!p_projection.direct) {
+		rd->compute_list_add_buffer_read(p_list, p_projection.index_buffer);
+	}
 	for (const auto &entry : materials) {
 		if (entry.value.frame == frame) {
 			rd->compute_list_add_buffer_read(p_list, entry.value.uniforms);
@@ -709,7 +1115,10 @@ void RaytracingMaterialSource::add_buffer_reads(RD::ComputeListID p_list) const 
 	}
 }
 
-void RaytracingMaterialSource::append_buffer_reads(LocalVector<RID> &r_buffers) const {
+void RaytracingMaterialSource::append_buffer_reads(LocalVector<RID> &r_buffers, const Projection &p_projection) const {
+	if (!p_projection.direct) {
+		r_buffers.push_back(p_projection.index_buffer);
+	}
 	for (const auto &entry : materials) {
 		if (entry.value.frame == frame) {
 			r_buffers.push_back(entry.value.uniforms);
@@ -749,6 +1158,13 @@ void RaytracingMaterialSource::clear() {
 	attributes.clear();
 	mesh_layouts.clear();
 	texture_arrays.clear();
+	epoch = material_source_epoch.increment();
+	for (int i = 0; i < 2; i++) {
+		layouts[i] = {};
+		predicted[i] = {};
+		pressure[i] = 0;
+	}
+	texture_2d_count = 0;
 	contexts.clear();
 	uploaded_contexts.clear();
 	shaders.clear();

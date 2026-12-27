@@ -1878,6 +1878,7 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/material_tile_size", PROPERTY_HINT_ENUM, "4:4,8:8"), 8);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/material_adaptive_resolution", true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/material_preparation_budget", PROPERTY_HINT_RANGE, "1,4096,1"), 64);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/amd_gi/material_texture_reserve", PROPERTY_HINT_RANGE, "0,4096,1"), 64);
 	GLOBAL_DEF_BASIC("rendering/global_illumination/amd_gi/multibounce", true);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/screen_feedback", false);
 	GLOBAL_DEF("rendering/global_illumination/amd_gi/cache_all_hits", true);

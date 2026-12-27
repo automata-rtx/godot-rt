@@ -30,6 +30,8 @@
 
 #include "amd_gi.h"
 
+#include "amd_gi_texture_budget.h"
+
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
@@ -140,12 +142,14 @@ bool AMDGI::is_supported() {
 	RD *rd = RD::get_singleton();
 	// Include the optional debug image/counters and capture buffer in the
 	// declared shader interface, even when their runtime branches are inactive.
-	return rd->has_feature(RD::SUPPORTS_HALF_FLOAT) && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 38 && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= 38 && rd->limit_get(RD::LIMIT_MAX_COMPUTE_SHARED_MEMORY_SIZE) >= 32768 && rd->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= 12 && rd->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET) >= 12 && rd->limit_get(RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS) >= 8;
+	constexpr uint32_t samplers = AMDGITextureBudget::FIXED_SAMPLED + AMDGITextureBudget::MATERIAL_SAMPLERS;
+	return RaytracingMaterialSource::texture_limit(false) > 0 && rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_SHADER_STAGE) >= samplers && rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_UNIFORM_SET) >= samplers &&
+			rd->has_feature(RD::SUPPORTS_HALF_FLOAT) && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 38 && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= 38 && rd->limit_get(RD::LIMIT_MAX_COMPUTE_SHARED_MEMORY_SIZE) >= 32768 && rd->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) >= 12 && rd->limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET) >= 12 && rd->limit_get(RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS) >= 8;
 }
 
 bool AMDGI::is_regional_supported() {
 	RD *rd = RD::get_singleton();
-	return is_supported() && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 41 && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= 41 && rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= 32 && rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_SHADER_STAGE) >= 34 && rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) >= 32 && rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_UNIFORM_SET) >= 32;
+	return is_supported() && RaytracingMaterialSource::texture_limit(true) > 0 && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) >= 41 && rd->limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) >= 41 && rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= 32 && rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_SHADER_STAGE) >= 34 && rd->limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) >= 32 && rd->limit_get(RD::LIMIT_MAX_SAMPLERS_PER_UNIFORM_SET) >= 34;
 }
 
 // Explicit GPU readback diagnostic: verify the complete hash prefix, unique
@@ -527,30 +531,64 @@ Dictionary AMDGI::get_diagnostics(const Ref<RenderSceneBuffersRD> &p_buffers) {
 	return result;
 }
 
+bool AMDGI::can_render_materials(const RaytracingGIScene &p_scene) const {
+	const RaytracingMaterialSource &materials = p_scene.get_source_materials();
+	// A projection borrows this collection's live textures and buffer addresses.
+	// Even another collection of the same revision must prepare its own bindings.
+	return p_scene.is_ready() && !preparation_hold && projection_valid && published_layout.epoch == materials.get_epoch() && projected_frame == materials.get_frame();
+}
+
 bool AMDGI::has_material_pipelines(const RaytracingGIScene &p_scene) const {
-	return material_preparation.is_ready(&p_scene, p_scene.get_source_materials().get_shader_revision());
+	return can_render_materials(p_scene) && !requested_layout.overflow && published_layout.covers(requested_layout) && material_projection.fallback_count == 0;
 }
 
 Dictionary AMDGI::get_preparation_status(const RaytracingGIScene &p_scene) const {
-	const bool ready = !preparation_hold && has_material_pipelines(p_scene);
+	const RaytracingMaterialSource &materials = p_scene.get_source_materials();
+	const bool rendering = can_render_materials(p_scene);
+	const bool ready = has_material_pipelines(p_scene);
+	const bool active = version.is_valid() && published_layout.epoch == materials.get_epoch();
+	const bool building = pending && !pending->cancel.is_set() && pending->layout.epoch == materials.get_epoch();
+	const MaterialLayout demand = materials.get_layout(regional_batch);
+	const bool overflow = demand.overflow;
 	Dictionary status;
-	status["state"] = preparation_hold ? "gathering" : (ready ? "ready" : (preparation_failed ? "failed" : "compiling"));
+	if (preparation_hold || !p_scene.is_ready()) {
+		status["state"] = "gathering";
+	} else if (ready) {
+		status["state"] = "ready";
+	} else if (!demand.valid) {
+		status["state"] = "unavailable";
+	} else if (rendering && !overflow && published_layout.covers(demand) && material_projection.fallback_count > 0) {
+		status["state"] = "waiting_for_textures";
+	} else if (preparation_failed) {
+		status["state"] = "failed";
+	} else {
+		status["state"] = overflow && rendering ? "capacity_limited" : "compiling";
+	}
 	status["ready"] = ready;
-	status["revision"] = p_scene.get_source_materials().get_shader_revision();
+	status["rendering"] = rendering;
+	status["fallback_count"] = rendering ? material_projection.fallback_count : 0;
+	status["overflow"] = overflow;
+	status["revision"] = materials.get_shader_revision();
+	status["active_revision"] = active ? published_layout.revision : 0;
+	status["pending_revision"] = building ? pending->layout.revision : 0;
+	status["prewarming"] = building && pending->speculative && ready;
+	status["material_textures_2d"] = materials.get_texture_2d_count();
+	status["material_texture_capacity_2d"] = demand.texture_2d_capacity;
+	status["active_texture_capacity_2d"] = active ? published_layout.texture_2d_capacity : 0;
 	status["material_errors"] = p_scene.get_preparation_material_errors();
-	status["completed_passes"] = ready ? (PASS_COUNT - uint32_t(!diagnostic_source_enabled()) - uint32_t(!regional_batch)) : (pending ? pending->completed_passes.get() : 0);
-	status["total_passes"] = PASS_COUNT - uint32_t(!diagnostic_source_enabled()) - uint32_t(!regional_batch);
+	const uint32_t total = PASS_COUNT - uint32_t(!diagnostic_source_enabled()) - uint32_t(!regional_batch);
+	status["completed_passes"] = ready ? total : (building ? pending->completed_passes.get() : 0);
+	status["total_passes"] = total;
 	status["bytecode_or_resident_cache_hit"] = preparation_cache_hit;
 	return status;
 }
 
 void AMDGI::prepare_scene_material_pipelines(const RaytracingGIScene &p_scene, bool p_hold) {
 	preparation_hold = p_hold;
+	update_material_pipelines(p_hold ? nullptr : &p_scene);
 	if (p_hold) {
-		update_material_pipelines(nullptr);
 		return;
 	}
-	update_material_pipelines(&p_scene);
 	// Legacy image fixtures advance scripted phases after a fixed number of
 	// frames. Their launcher can hold the fixture clock during preparation.
 	static const bool wait_for_fixture = OS::get_singleton()->get_environment("GODOT_AMD_GI_FIXTURE_WAIT_FOR_PIPELINES") == "1";
@@ -588,10 +626,16 @@ void AMDGI::build_material_passes(void *p_data) {
 			build.failed.set();
 		}
 		if (trace) {
-			print_verbose(vformat("AMD GI pipeline revision=%d pass=%d driver_ms=%.3f", build.revision, pass, (os->get_ticks_usec() - start) / 1000.0));
+			print_verbose(vformat("AMD GI pipeline revision=%d pass=%d driver_ms=%.3f", build.layout.revision, pass, (os->get_ticks_usec() - start) / 1000.0));
 		}
 	}
 }
+
+#ifdef THREADS_ENABLED
+// Only the render thread admits work. Workers release their own slots so an
+// inactive regional view never holds the main camera's compilation budget.
+static SafeNumeric<uint32_t> amd_gi_driver_workers;
+#endif
 
 void AMDGI::build_material_pipelines(void *p_data) {
 	MaterialBuild &build = *static_cast<MaterialBuild *>(p_data);
@@ -615,6 +659,9 @@ void AMDGI::build_material_pipelines(void *p_data) {
 			break;
 		}
 	}
+#ifdef THREADS_ENABLED
+	amd_gi_driver_workers.sub(build.worker_count);
+#endif
 	build.finished.set();
 }
 
@@ -631,6 +678,11 @@ bool AMDGI::suspend_material_pipelines() {
 	// A new scene may reuse the old object's address and revision. Only exact
 	// generated source (including case IDs and descriptor capacities) can rebind it.
 	material_preparation = {};
+	prewarm_preparation = {};
+	requested_layout = {};
+	published_layout = {};
+	material_projection.clear();
+	preparation_cache_hit = false;
 	preparation_hold = false;
 	preparation_failed = false;
 	if (blue_noise.is_valid()) {
@@ -661,6 +713,13 @@ bool AMDGI::poll_material_build() {
 	if (pending->cancel.is_set()) {
 		return true;
 	}
+#ifdef THREADS_ENABLED
+	const uint32_t busy = amd_gi_driver_workers.get();
+	if (busy >= pending->worker_count) {
+		return false;
+	}
+	pending->worker_count = pending->speculative ? 1u : pending->worker_count - busy;
+#endif
 	for (uint32_t i = 0; i < PASS_COUNT; i++) {
 		if (!shader.is_variant_enabled(i)) {
 			continue;
@@ -687,6 +746,7 @@ bool AMDGI::poll_material_build() {
 #ifdef THREADS_ENABLED
 	Thread::Settings settings;
 	settings.priority = Thread::PRIORITY_LOW;
+	amd_gi_driver_workers.add(pending->worker_count);
 	pending->worker.start(build_material_pipelines, pending, settings);
 	return false;
 #else
@@ -696,68 +756,149 @@ bool AMDGI::poll_material_build() {
 }
 
 void AMDGI::update_material_pipelines(const RaytracingGIScene *p_scene) {
-	const uint64_t revision = p_scene ? p_scene->get_source_materials().get_shader_revision() : 0;
-	if (p_scene && material_preparation.is_ready(p_scene, revision)) {
+	projection_valid = false;
+	if (!p_scene) {
+		if (pending) {
+			pending->cancel.set();
+			if (poll_material_build()) {
+				free_material_build();
+			}
+		}
 		return;
+	}
+
+	const RaytracingMaterialSource &materials = p_scene->get_source_materials();
+	const uint64_t epoch = materials.get_epoch();
+	if (requested_layout.epoch != epoch) {
+		material_projection.clear();
+		material_preparation = {};
+		prewarm_preparation = {};
+		preparation_failed = false;
+		preparation_cache_hit = false;
+	}
+	// This is the entire queue behind the immutable in-flight job. Streamed
+	// additions replace the queued target, never restart the working compiler.
+	requested_layout = materials.get_layout(regional_batch);
+	projected_frame = materials.get_frame();
+	if (requested_layout.valid && version.is_valid() && published_layout.epoch == epoch) {
+		projection_valid = materials.project(published_layout, material_projection);
 	}
 	OS *os = OS::get_singleton();
 	if (pending) {
-		if (pending->scene != p_scene || pending->revision != revision) {
+		if (pending->layout.epoch != epoch || !requested_layout.valid) {
 			pending->cancel.set();
 		}
 		if (!poll_material_build()) {
 			return;
 		}
-		if (!pending->cancel.is_set() && pending->failed_pass == PASS_COUNT) {
-			SWAP(version, pending->version);
-			SWAP(published_source, pending->source);
-			for (uint32_t i = 0; i < PASS_COUNT; i++) {
-				SWAP(pipelines[i], pending->pipelines[i]);
+
+		bool failed = pending->failed_pass != PASS_COUNT;
+		if (!pending->cancel.is_set() && !failed) {
+			// A finished intermediate is useful under continuous streaming. Test
+			// its current-frame bindings before retiring any published resources.
+			RaytracingMaterialSource::Projection candidate;
+			candidate.inherit(material_projection);
+			if (!materials.project(pending->layout, candidate)) {
+				failed = true;
+			} else if (!projection_valid || pending->layout.covers(requested_layout) ||
+					(!published_layout.covers(requested_layout) && candidate.fallback_count <= material_projection.fallback_count)) {
+				SWAP(version, pending->version);
+				SWAP(published_source, pending->source);
+				for (uint32_t i = 0; i < PASS_COUNT; i++) {
+					SWAP(pipelines[i], pending->pipelines[i]);
+				}
+				published_layout = pending->layout;
+				material_projection.swap(candidate);
+				projection_valid = true;
+				material_preparation.publish(p_scene, published_layout.revision);
+				prewarm_preparation = {};
+				preparation_cache_hit = pending->bytecode_cache_hit;
+				preparation_failed = false;
+				RD::get_singleton()->request_pipeline_cache_checkpoint();
+				print_verbose(vformat("AMD GI material pipelines ready revision=%d bytecode_cache_hit=%s elapsed_ms=%.3f", published_layout.revision, preparation_cache_hit, (os->get_ticks_usec() - pending->start_usec) / 1000.0));
 			}
-			material_preparation.publish(p_scene, revision);
-			preparation_cache_hit = pending->bytecode_cache_hit;
-			// Save even small GI additions before gameplay, rather than depending
-			// on the generic cache-size threshold or an eventual clean shutdown.
-			RD::get_singleton()->request_pipeline_cache_checkpoint();
-			print_verbose(vformat("AMD GI material pipelines ready revision=%d bytecode_cache_hit=%s elapsed_ms=%.3f", revision, pending->bytecode_cache_hit, (os->get_ticks_usec() - pending->start_usec) / 1000.0));
-			free_material_build();
-			return;
 		}
-		if (!pending->cancel.is_set()) {
+		if (!pending->cancel.is_set() && failed) {
 			preparation_failed = true;
 			if (pending->inject_failure && pending->failed_pass != PASS_COUNT) {
 				material_failure_injected = true;
 			}
-			if (material_preparation.record_failure(os->get_ticks_usec())) {
-				WARN_PRINT(vformat("AMD GI material revision %d could not prepare pass %d. Using native lighting until a retry succeeds (up to 30 seconds between attempts).", revision, pending->failed_pass));
+			AMDGIPipelinePreparationState &retry = pending->speculative ? prewarm_preparation : material_preparation;
+			if (retry.record_failure(os->get_ticks_usec())) {
+				WARN_PRINT(vformat("AMD GI material revision %d failed at pass %d or binding preparation. Retrying with bounded backoff. Compatible GI remains active where available.", pending->layout.revision, pending->failed_pass));
 			}
-		} else {
-			print_verbose(vformat("AMD GI discarded superseded material revision %d.", pending->revision));
 		}
 		free_material_build();
 	}
-	if (!p_scene || !material_preparation.can_attempt(p_scene, revision, os->get_ticks_usec())) {
+	if (!requested_layout.valid) {
 		return;
 	}
-	String source = p_scene->get_source_materials().get_shader_source();
+
+	MaterialLayout target = requested_layout;
+	const bool speculative = version.is_valid() && published_layout.epoch == epoch && published_layout.covers(requested_layout);
+	if (speculative) {
+		if (!projection_valid) {
+			// Rebuilding identical shaders cannot fix a failed buffer upload.
+			preparation_failed = true;
+			return;
+		}
+#ifndef THREADS_ENABLED
+		// Optional work must never run synchronously during gameplay.
+		return;
+#else
+		if (requested_layout.overflow || material_projection.fallback_count > 0) {
+			return;
+		}
+		target = materials.get_layout(regional_batch, true);
+		if (!target.valid || target.overflow || !target.covers(published_layout) || published_layout.covers(target)) {
+			return;
+		}
+#endif
+	}
+
+	// Keep a previously warmed 2D tier when an unrelated new shader arrives.
+	// Live bindings of other types still take priority over optional padding.
+	if (!speculative && projection_valid && !target.overflow && target.texture_2d_capacity &&
+			published_layout.texture_2d_capacity > target.texture_2d_capacity) {
+		const uint32_t spare = RaytracingMaterialSource::texture_limit(regional_batch) - target.texture_capacity;
+		const uint32_t extra = MIN(spare, published_layout.texture_2d_capacity - target.texture_2d_capacity);
+		if (extra) {
+			target.tables.write[target.find_table(ShaderLanguage::TYPE_SAMPLER2D)].capacity += extra;
+			target.texture_capacity += extra;
+			target.texture_2d_capacity += extra;
+		}
+	}
+
+	// Retry by registry lifetime, not changing source revision. A failing
+	// compiler cannot be retriggered every frame by a stream of new shaders.
+	AMDGIPipelinePreparationState &retry = speculative ? prewarm_preparation : material_preparation;
+	if (!retry.can_attempt(p_scene, epoch, os->get_ticks_usec())) {
+		return;
+	}
+	const String source = materials.get_shader_source(target);
 	if (version.is_valid() && published_source == source) {
-		material_preparation.publish(p_scene, revision);
-		preparation_failed = false;
+		// Full source equality is the only safe rebind across registry epochs.
+		published_layout = target;
+		projection_valid = materials.project(published_layout, material_projection);
+		material_preparation.publish(p_scene, target.revision);
+		preparation_failed = !projection_valid;
 		preparation_cache_hit = true;
-		print_verbose(vformat("AMD GI material pipelines ready revision=%d resident_cache_hit=true", revision));
+		print_verbose(vformat("AMD GI material pipelines ready revision=%d resident_cache_hit=true", target.revision));
 		return;
 	}
-	start_material_build(p_scene, revision, source);
+	start_material_build(target, source, speculative);
 }
 
-void AMDGI::start_material_build(const RaytracingGIScene *p_scene, uint64_t p_revision, const String &p_source) {
+void AMDGI::start_material_build(const MaterialLayout &p_layout, const String &p_source, bool p_speculative) {
 	OS *os = OS::get_singleton();
 	preparation_failed = false;
-	preparation_cache_hit = false;
+	if (!p_speculative) {
+		preparation_cache_hit = false;
+	}
 	pending = memnew(MaterialBuild);
-	pending->scene = p_scene;
+	pending->layout = p_layout;
 	pending->source = p_source;
-	pending->revision = p_revision;
+	pending->speculative = p_speculative;
 	pending->start_usec = os->get_ticks_usec();
 	pending->worker_count = CLAMP(os->get_processor_count() / 2, 1, 4);
 	const String workers = os->get_environment("GODOT_AMD_GI_PIPELINE_WORKERS");
@@ -788,7 +929,7 @@ void AMDGI::start_material_build(const RaytracingGIScene *p_scene, uint64_t p_re
 	const String injection = os->get_environment("GODOT_AMD_GI_FAIL_MATERIAL_PIPELINE");
 	pending->inject_failure = injection == "always:last" || (injection == "once:last" && !material_failure_injected);
 	if (os->is_stdout_verbose()) {
-		print_verbose(vformat("AMD GI preparing material revision=%d source_sha256=%s", p_revision, p_source.sha256_text()));
+		print_verbose(vformat("AMD GI preparing material revision=%d source_sha256=%s regional=%s prewarm=%s capacity_2d=%d", p_layout.revision, p_source.sha256_text(), regional_batch, p_speculative, p_layout.texture_2d_capacity));
 	}
 	shader.version_set_compute_code(pending->version, {}, "", p_source, defines);
 }
@@ -1230,7 +1371,7 @@ RID AMDGI::get_render_uniform_set(RenderContext &r_context, uint32_t p_pass, RID
 Error AMDGI::add_render_source_reads(RenderContext &r_context, RD::ComputeListID p_list) {
 	if (r_context.disable_buffer_read_groups) {
 		r_context.scene->add_geometry_reads(p_list);
-		r_context.scene->get_source_materials().add_buffer_reads(p_list);
+		r_context.scene->get_source_materials().add_buffer_reads(p_list, material_projection);
 		return OK;
 	}
 	static const bool validate_buffer_read_groups = OS::get_singleton()->get_environment("GODOT_AMD_GI_VALIDATE_BUFFER_READ_GROUPS") == "1";
@@ -1248,7 +1389,7 @@ Error AMDGI::add_render_source_reads(RenderContext &r_context, RD::ComputeListID
 bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<RenderSceneBuffersRD> &p_buffers, RID p_normals, const Projection &p_projection, const Transform3D &p_camera, float p_exposure, const Environment &p_environment, RenderContext &r_context, const Ref<BatchData> &p_batch, const RD::BufferReadGroup *p_shared_source_reads) {
 	ERR_FAIL_COND_V(r_context.prepared, false);
 	r_context.next_pass = RESERVOIR_RESET;
-	if (p_projection.is_orthogonal() || !p_scene.is_ready() || p_normals.is_null() || !has_material_pipelines(p_scene)) {
+	if (p_projection.is_orthogonal() || !p_scene.is_ready() || p_normals.is_null() || !can_render_materials(p_scene)) {
 		return false;
 	}
 	RD *rd = RD::get_singleton();
@@ -1608,7 +1749,7 @@ bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<R
 	const RID exposure_texture = p_environment.auto_exposure.is_valid() ? p_environment.auto_exposure : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_WHITE);
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 58, Vector<RID>{ sampler, exposure_texture }));
 	LocalVector<RD::Uniform> material_uniforms;
-	p_scene.get_source_materials().append_uniforms(material_uniforms);
+	p_scene.get_source_materials().append_uniforms(material_uniforms, material_projection);
 	static const bool disable_binding_reuse = OS::get_singleton()->get_environment("GODOT_AMD_GI_DISABLE_BINDING_REUSE") == "1";
 	static const bool validate_bindings = OS::get_singleton()->get_environment("GODOT_AMD_GI_VALIDATE_BINDINGS") == "1";
 	if (!disable_binding_reuse) {
@@ -1688,7 +1829,7 @@ bool AMDGI::prepare_render_context(const RaytracingGIScene &p_scene, const Ref<R
 		// each pass still declares reads using the buffers' current trackers.
 		LocalVector<RID> buffers;
 		p_scene.append_geometry_buffer_reads(buffers);
-		p_scene.get_source_materials().append_buffer_reads(buffers);
+		p_scene.get_source_materials().append_buffer_reads(buffers, material_projection);
 		if (rd->buffer_read_group_prepare(source_buffer_reads, buffers) != OK) {
 			data->valid = false;
 			ERR_FAIL_V(false);
@@ -2378,7 +2519,7 @@ void AMDGI::configure_batch_contexts(RenderContext *p_contexts, const RegionInpu
 bool AMDGI::prepare_regions(const RaytracingGIScene &p_scene, const Ref<RenderSceneBuffersRD> &p_owner, const RegionInput &p_uniform, const RegionInput *p_scoped, uint32_t p_scoped_count, const LogicalView &p_parent, const Environment &p_environment) {
 	ERR_FAIL_COND_V(!regional_batch || p_owner.is_null() || p_uniform.buffers.is_null() || (p_scoped_count != 0 && p_scoped_count != 2) || (p_scoped_count && !p_scoped), false);
 	ERR_FAIL_COND_V(p_uniform.parent_uv_rect != Rect2(0, 0, 1, 1) || (p_scoped_count && p_scoped[0].parent_uv_rect != Rect2(0, 0, 1, 1)), false);
-	if (p_parent.output_size.x <= 0 || p_parent.output_size.y <= 0 || p_parent.projection.is_orthogonal() || !p_scene.is_ready() || !has_material_pipelines(p_scene)) {
+	if (p_parent.output_size.x <= 0 || p_parent.output_size.y <= 0 || p_parent.projection.is_orthogonal() || !p_scene.is_ready() || !can_render_materials(p_scene)) {
 		return false;
 	}
 	const int requested_stride = GLOBAL_GET("rendering/global_illumination/amd_gi/probe_spacing");
@@ -2594,7 +2735,7 @@ bool AMDGI::prepare_regions(const RaytracingGIScene &p_scene, const Ref<RenderSc
 
 bool AMDGI::render_regions(const RaytracingGIScene &p_scene, const Ref<RenderSceneBuffersRD> &p_owner, const RegionInput *p_regions, uint32_t p_count, const LogicalView &p_parent, const Environment &p_environment) {
 	ERR_FAIL_COND_V(!regional_batch || p_count == 0 || p_count > 2 || !p_regions || p_owner.is_null(), false);
-	if (!p_owner->has_custom_data(RB_SCOPE_AMD_GI_BATCH) || !has_material_pipelines(p_scene)) {
+	if (!p_owner->has_custom_data(RB_SCOPE_AMD_GI_BATCH) || !can_render_materials(p_scene)) {
 		return false;
 	}
 	Ref<BatchData> batch = p_owner->get_custom_data(RB_SCOPE_AMD_GI_BATCH);

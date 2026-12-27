@@ -723,8 +723,9 @@ RayHit decode_hit(RayRecord record, vec2 barycentrics) {
 		GISourceMaterial material = gi_source_material(instance, primitive, barycentrics, front_face, 0.0);
 		ray.diffuse = vec4(material.albedo.rgb, 0);
 		ray.emission = front_face ? material.emission : vec4(0);
-		// Base-emissivity classification is separate from evaluated RGB.
-		ray.emission.w = front_face && (hit.geometry.y & 16u) != 0u ? 1.0 : 0.0;
+		// Native emission uses a unit base factor. Keep the negative proxy
+		// marker on either face so stale screen lighting cannot light a proxy.
+		ray.emission.w = material.emission.w < 0.0 ? -1.0 : (front_face && (hit.geometry.y & 16u) != 0u ? 1.0 : 0.0);
 	}
 	return ray;
 }

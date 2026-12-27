@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_amd_gi_pipeline_preparation)
 
 #include "servers/rendering/renderer_rd/environment/amd_gi_pipeline_preparation.h"
+#include "servers/rendering/renderer_rd/environment/amd_gi_texture_budget.h"
 
 namespace TestAMDGiPipelinePreparation {
 
@@ -114,6 +115,44 @@ TEST_CASE("[AMDGI] Pipeline failures retain compatible state and recover with bo
 	const int other_scene = 0;
 	CHECK(state.can_attempt(&other_scene, 4, now));
 	CHECK_FALSE(state.is_ready(&other_scene, 2));
+}
+
+TEST_CASE("[AMDGI] Material texture reservations respect device limits and live textures") {
+	using RendererRD::AMDGITextureBudget;
+	CHECK(AMDGITextureBudget::limit(128, 128, false) == 61);
+	CHECK(AMDGITextureBudget::limit(128, 128, true) == 52);
+	CHECK(AMDGITextureBudget::limit(40, 300, true) == 18);
+	CHECK(AMDGITextureBudget::limit(16, 300, false) == 0);
+	CHECK(AMDGITextureBudget::limit(2048, 75, true) == 0);
+	CHECK(AMDGITextureBudget::limit(100000, 100000, false) == UINT16_MAX);
+
+	auto capacity = [](uint32_t p_live, uint32_t p_previous, uint32_t p_request) {
+		AMDGITextureBudget budget;
+		budget.count(p_live, p_previous);
+		CHECK(budget.fit(1024, 1015));
+		return budget.allocate(p_live, p_previous, p_request);
+	};
+	CHECK(capacity(24, 1, 0) == 32);
+	CHECK(capacity(24, 1, 64) == 64);
+	CHECK(capacity(33, 64, 64) == 64);
+	CHECK(capacity(1, 64, 0) == 64);
+	CHECK(capacity(65, 64, 64) == 128);
+	CHECK(capacity(21, 1, 65) == 128);
+
+	AMDGITextureBudget mixed;
+	mixed.count(32, 64);
+	mixed.count(8, 1);
+	mixed.count(0, 1);
+	CHECK(mixed.fit(53, 44));
+	CHECK(mixed.allocate(32, 64, 64) == 35);
+	CHECK(mixed.allocate(8, 1, 0) == 8);
+	CHECK(mixed.allocate(0, 1, 0) == 1);
+
+	AMDGITextureBudget main_only;
+	main_only.count(47, 44);
+	CHECK(main_only.fit(53, 44));
+	CHECK(main_only.allocate(47, 44, 64) == 53);
+	CHECK_FALSE(main_only.fit(46, 37));
 }
 
 } // namespace TestAMDGiPipelinePreparation

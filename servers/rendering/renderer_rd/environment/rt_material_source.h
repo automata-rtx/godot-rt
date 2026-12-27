@@ -64,6 +64,54 @@ public:
 		uint32_t info[4] = {};
 	};
 	static_assert(sizeof(Context) == 144);
+	// Layout owns immutable COW snapshots. No live scene resources are held by a build.
+	struct Table {
+		ShaderLanguage::DataType type;
+		uint32_t capacity = 0;
+	};
+	struct Layout {
+		uint64_t epoch = 0;
+		uint64_t revision = 0;
+		Vector<Shader> shaders;
+		Vector<Table> tables;
+		uint32_t texture_capacity = 0;
+		uint32_t texture_2d_capacity = 0;
+		bool valid = false;
+		bool overflow = false;
+		bool covers(const Layout &p_other) const;
+		int find_table(ShaderLanguage::DataType p_type) const;
+		const Shader *find_shader(uint32_t p_id) const;
+	};
+	// Per pipeline owner. Only a mismatch needs separate context and index
+	// buffers. Geometry, native uniforms and animated attributes stay current.
+	struct Projection {
+		uint32_t fallback_count = 0;
+		Projection() = default;
+		Projection(const Projection &) = delete;
+		Projection &operator=(const Projection &) = delete;
+		~Projection() { clear(); }
+		void clear();
+		void swap(Projection &p_other);
+		void inherit(const Projection &p_other);
+
+	private:
+		friend class RaytracingMaterialSource;
+		Layout layout;
+		uint64_t frame = 0;
+		uint64_t epoch = 0;
+		bool direct = false;
+		HashMap<RID, uint32_t> admitted;
+		Vector<Vector<RID>> textures;
+		RID context_buffer;
+		RID index_buffer;
+		uint32_t context_capacity = 0;
+		uint32_t index_capacity = 0;
+	};
+	RaytracingMaterialSource();
+	uint64_t get_epoch() const { return epoch; }
+	uint64_t get_frame() const { return frame; }
+	Layout get_layout(bool p_regional, bool p_predict = false) const;
+	bool project(const Layout &p_layout, Projection &r_projection) const;
 	void begin_frame();
 	void clear();
 	Error prepare_surface(RID p_material, RID p_mesh, uint32_t p_surface, Context &r_context);
@@ -71,11 +119,13 @@ public:
 	Error add_surface(RID p_material, const RendererSceneRender::RaytracingGIInstance &p_instance, uint32_t p_surface, const Color &p_color, const Color &p_custom, Context *r_base_context = nullptr, bool p_validate_retained = false);
 	bool retain_contexts(uint32_t p_count);
 	bool end_frame();
-	String get_shader_source() const;
+	static uint32_t texture_limit(bool p_regional);
+	uint32_t get_texture_2d_count() const { return texture_2d_count; }
+	String get_shader_source(const Layout &p_layout) const;
 	uint64_t get_shader_revision() const { return shader_revision; }
-	void append_uniforms(LocalVector<RD::Uniform> &r_uniforms) const;
-	void add_buffer_reads(RD::ComputeListID p_list) const;
-	void append_buffer_reads(LocalVector<RID> &r_buffers) const;
+	void append_uniforms(LocalVector<RD::Uniform> &r_uniforms, const Projection &p_projection) const;
+	void add_buffer_reads(RD::ComputeListID p_list, const Projection &p_projection) const;
+	void append_buffer_reads(LocalVector<RID> &r_buffers, const Projection &p_projection) const;
 	~RaytracingMaterialSource();
 
 private:
@@ -109,6 +159,8 @@ private:
 		String code;
 		Context context;
 		uint32_t shader = 0;
+		uint64_t first_frame = 0;
+		bool sensitive = false;
 		uint64_t frame = 0;
 	};
 	struct SurfaceLayout {
@@ -133,7 +185,7 @@ private:
 		Vector<RID> textures;
 		HashMap<RID, uint32_t> indices;
 		RID fallback;
-		uint32_t capacity = 1;
+		uint32_t capacity[2] = { 1, 1 };
 		bool operator<(const TextureArray &p_other) const { return type < p_other.type; }
 	};
 	HashMap<RID, Material> materials;
@@ -142,6 +194,7 @@ private:
 	HashMap<String, uint32_t> shader_ids;
 	Vector<Shader> shaders;
 	Vector<TextureArray> texture_arrays;
+	uint32_t texture_2d_count = 0;
 	LocalVector<Context> contexts;
 	LocalVector<Context> uploaded_contexts;
 	uint32_t context_cursor = 0;
@@ -153,6 +206,13 @@ private:
 	uint32_t context_capacity = 0;
 	uint64_t frame = 0;
 	uint64_t shader_revision = 1;
+	uint64_t epoch = 0;
+	Layout layouts[2];
+	Layout predicted[2];
+	uint32_t pressure[2] = {};
+	uint32_t missing_contexts = 0;
+	void update_layout(bool p_regional, uint32_t p_reserve);
+	const TextureArray *find_array(ShaderLanguage::DataType p_type) const;
 	int texture_array(ShaderLanguage::DataType p_type, RID p_fallback);
 	bool update_buffer(RID &r_buffer, Vector<uint8_t> &r_previous, const Vector<uint8_t> &p_bytes);
 	Error surface_context(RID p_mesh, uint32_t p_surface, Context &r_context);
